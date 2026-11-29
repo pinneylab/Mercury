@@ -1,6 +1,6 @@
 ---
 name: htbam-processing
-description: Run HT-BAM image processing (stitch, background-subtract, corner check, feature finding, quantification) for one experiment with the mercury-run CLI, recording every decision. Use when asked to process, re-process, or check processing of a scope_data/YYYYMMDD experiment, or to set up a processing.yaml.
+description: Run HT-BAM image processing (stitch, background-subtract, feature finding, quantification) for one experiment with the mercury-run CLI, recording every decision. Use when asked to process, re-process, or check processing of a scope_data/YYYYMMDD experiment, or to set up a processing.yaml.
 ---
 
 # HT-BAM processing with mercury-run
@@ -18,7 +18,7 @@ anything else to the user. The CLI writes the record; you never write it by hand
 | `processing.resolved.yaml` | the CLI | The lockfile: every parameter actually used, with its source, plus QC. |
 | `processing.log.jsonl` | the CLI | Append-only history of stages, decisions, escalations, notes. |
 
-Large outputs go under the experiment root: `qc/` (seam/corner tables, logs, ROI cache),
+Large outputs go under the experiment root: `qc/` (test stitches, logs, ROI cache),
 `stitched_images/`, `bgsub_images/`, `summary_images/`, `processed/` (final CSVs).
 
 ## Command
@@ -41,7 +41,8 @@ those logs only when diagnosing a failure.
 1. **No config yet?** Run `template` and draft `processing.yaml` with the user. Fill in only
    what is in their notebook, their old `process.ipynb`, or the data folder (imaging.csv,
    series_index.json). Do not invent corners, rotation, or which images are references;
-   ask. `stitching.rotation` is required and comes from the user (their notebook or a
+   ask. Corners are picked by the user with `pick-corners` after `bgsub`; leave them out of
+   a new config unless the user gives them to you. `stitching.rotation` is required and comes from the user (their notebook or a
    previous experiment on the same setup); never pick one yourself. Test rasters should
    have visible, non-repeating features (device edge, brightfield, button quant), one or
    more per objective (nosepiece).
@@ -80,12 +81,12 @@ Allowed keys (the CLI refuses everything else):
 - `series.<name>.reference` / `.reference.pick` / `.reference.by` / `.reference.image`:
   e.g. `pick: max, by: concentration` for a standard curve, `pick: first, by: time_index`
   for kinetics.
-- `devices.<d>.corners`, `series.<name>.corners.<d>`: **only** to enter corners the user
-  picked and gave you. Never type in corners you estimated yourself; the `corners` stage
-  refines guesses automatically.
 
-The corners stage already refits corners within the QC gates. Stitching parameters are
-not estimated by the pipeline at all: rotation and overlaps are the user's, checked by
+Nothing image-derived is estimated by the pipeline. Corners are the user's: the
+`corners` stage only records them and, when a series/device has none, stops with the
+`pick-corners` command to relay. Never estimate, nudge or "fix" corners yourself, and do
+not judge from summary images that corners are fine in the user's place. Stitching
+parameters work the same way: rotation and overlaps are the user's, checked by
 eye via teststitch. Do not tune them, and do not suggest values from your own analysis.
 `python -m mercury.calibration` is an experimental helper the user may run for a first
 guess; run it only if they ask, and present its output as a suggestion to check.
@@ -98,7 +99,8 @@ Use `note --reason "<text>"` to log any judgement call that is not an override.
 - `features`, `coerce_chamber_center`, `identifiers`, `devices`, background matching,
   excluding images or series: anything that changes which data are reported, or how.
 - `--overwrite` (replacing outputs not made by this record, e.g. a hand-run stitch).
-- Any stitching setting (`stitching.*`, `acqui_origin`).
+- Any stitching setting (`stitching.*`, `acqui_origin`) or corners (`devices.<d>.corners`,
+  `series.<name>.corners`). The user edits `processing.yaml` for these.
 - `--allow-dirty` (running with uncommitted Mercury changes). Acceptable for a test run
   the user asked for; say so in the report.
 - Re-running a stage whose outputs were already used downstream in the notebook.
@@ -121,11 +123,9 @@ Use `note --reason "<text>"` to log any judgement call that is not an override.
 - **teststitch**: no numbers to read; it lists the test stitch images (rotation,
   overlap and its source per objective, flat-field) and waits for the user's approval.
   A failed test stitch (e.g. missing tiles) is reported in the escalation.
-- **corners**: `shift_first_px` is how far the starting guess was from where the
-  finders put features. A pass needs the final shift <= `qc.corner_max_shift_px` and the
-  ring check: each side's edge row must look like a unit cell and the ring outside must
-  not (this catches a grid shifted by a whole row or column). Per-stamp scatter of
-  4-7 px is normal finder noise. Details per stamp: `qc/corners/<series>_<device>.csv`.
+- **corners**: lists each series/device's corners, their source (`series_config` or
+  `device_config`) and the reference image. `needs_human` means some have none; relay the
+  `pick-corners` request.
 - **bgsub**: `n_without_background` images were subtracted with zeros, which is worth
   reporting.
 
@@ -134,7 +134,7 @@ Use `note --reason "<text>"` to log any judgement call that is not an override.
 End with:
 1. Stage table (`status` output).
 2. Decisions with sources: rotation and overlap per objective (user, approved when/by whom), corners
-   per series/device (guess -> final, shift), reference images and the rule that chose them.
+   per series/device (value and source), reference images and the rule that chose them.
 3. Warnings and any open escalations, with the exact request.
 4. Outputs: paths, rows, images, sha256 (from the resolved file).
 5. Overrides and notes you made, and whether `--allow-dirty` / `--overwrite` were used.

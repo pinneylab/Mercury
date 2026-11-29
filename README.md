@@ -47,7 +47,7 @@ Then in your conda environment, start the Jupyter server with the command `jupyt
 
 ### Command-line processing (`mercury-run`)
 
-`mercury-run` runs the standard pipeline (stitch, background subtract, check corners, find features, quantify) from one config file and records every parameter it used, so a run can be repeated and audited. It is built to be run by a person or by an agent.
+`mercury-run` runs the standard pipeline (stitch, background subtract, find features, quantify) from one config file and records every parameter it used, so a run can be repeated and audited. It is built to be run by a person or by an agent.
 
 `mercury-run` is installed with the package (`pip install -e .`; reinstall after pulling if the command is missing). `python -m mercury.pipeline` is equivalent.
 
@@ -57,7 +57,7 @@ Then in your conda environment, start the Jupyter server with the command `jupyt
 mercury-run template > processing.yaml
 ```
 
-Edit it for your experiment: `root` (the `scope_data/YYYYMMDD` folder), the `stitching.rotation` to stitch with (required; used exactly as given), one or more `test_rasters` per objective (rasters with visible, non-repeating features, e.g. the device edge, brightfield or button quant), each device's `dims`, `pinlist` and starting `corners`, and the series to quantify. Keep `processing.yaml` with your notebook entry, under git.
+Edit it for your experiment: `root` (the `scope_data/YYYYMMDD` folder), the `stitching.rotation` to stitch with (required; used exactly as given), one or more `test_rasters` per objective (rasters with visible, non-repeating features, e.g. the device edge, brightfield or button quant), each device's `dims` and `pinlist`, and the series to quantify. Corners are picked by hand once the images are stitched (see `corners` below). Keep `processing.yaml` with your notebook entry, under git.
 
 #### 2. Run the stages
 
@@ -83,7 +83,7 @@ Stages can also be run one at a time:
 | `teststitch` | Stitches the test rasters with your rotation and overlaps into `qc/test_stitches/`, then waits (exit 2) for `mercury-run approve`. Estimates nothing. |
 | `stitch` | Stitches every raster with the approved rotation and overlaps. Refuses if the settings changed since approval. |
 | `bgsub` | Background-subtracts with the matched backgrounds. |
-| `corners` | Refines each series' corners on its reference image and checks them (shift, lattice fit, ring check for a grid off by a whole row/column). |
+| `corners` | Records each series' corners from `processing.yaml` (`series.<name>.corners.<device>`, else `devices.<device>.corners`) and its reference image. Estimates and checks nothing. If a series/device has no corners it stops (exit 2) with the `pick-corners` command for that reference image. |
 | `reference` | Finds features on the reference image and caches the ROIs. |
 | `map` | Quantifies every image in each series and writes `<root>/processed/<output>`. |
 
@@ -97,7 +97,7 @@ Each command's last line is `RESULT {json}`. Exit codes:
 - **2**: needs a person. The result (and `status`) gives a specific request, e.g. review and approve the test stitches, or pick corners for a device with `pick-corners` and add them to `processing.yaml`. Then re-run the stage.
 - **1**: error (missing prerequisite, bad input, refused overwrite, or a code error).
 
-Library output goes to `<root>/qc/logs/`. Test stitches and QC tables (per-stamp corner offsets) go to `<root>/qc/`.
+Library output goes to `<root>/qc/logs/`. Test stitches and the ROI cache go to `<root>/qc/`.
 
 #### Files written next to `processing.yaml`
 
@@ -118,7 +118,7 @@ mercury-run override --config processing.yaml \
 mercury-run note --config processing.yaml --reason "d3 inlet debris near column 1"
 ```
 
-Only a few keys can be overridden (test rasters, reference image rules, and corners picked by a person). QC thresholds, features, identifiers and background matching can only be changed in `processing.yaml`.
+Only a few keys can be overridden (test rasters and reference image rules). Stitching settings, corners, features, identifiers and background matching can only be changed in `processing.yaml`.
 
 #### Safeguards
 

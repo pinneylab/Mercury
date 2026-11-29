@@ -4,13 +4,14 @@ Each stage takes a record.Run and returns a result dict
     {"stage": str, "status": "pass" | "warn" | "needs_human" | "fail", "summary": {...}}
 and records what it did in the resolved file and the log.
 
-The decision stage (corners) chooses parameters and may refit them within the QC
-gates; when it can't, it escalates (status needs_human) rather than guess. Stitching
-parameters are never estimated here: teststitch stitches the test rasters with the
-user's rotation/overlaps and waits for a person to approve them (`mercury-run approve`);
-estimating them is the separate, experimental mercury.calibration tool. Execution
-stages (stitch, bgsub, reference, map) only consume resolved values, so a resolved
-file replays without any decisions being re-made.
+No image-derived parameters are estimated here. Stitching uses the user's
+rotation/overlaps after a person approves test stitches (teststitch + `mercury-run
+approve`); estimating them is the separate, experimental mercury.calibration tool.
+Corners are the user's, picked with pick-corners; the corners stage only records them
+and asks for any that are missing (refinement/QC code is kept, unused, in
+mercury.processing.corners). Stages escalate (status needs_human) rather than guess,
+and only consume resolved values, so a resolved file replays without any decisions
+being re-made.
 
 Every stage skips itself when its inputs (hashed) are unchanged since its last
 successful run, unless redo=True.
@@ -549,93 +550,58 @@ def bgsub(run: Run, redo: bool = False, overwrite: bool = False, **_) -> dict:
 
 # --------------------------------------------------------------------------- corners
 
-def corners(run: Run, redo: bool = False, **_) -> dict:
-    from mercury.processing import corners as cq
+def resolve_corners(cfg: dict, s: dict, d: str) -> Tuple[Optional[list], Optional[str]]:
+    """Corners for one series/device from processing.yaml: series override, else device default."""
+    if (s.get("corners") or {}).get(d):
+        return s["corners"][d], "series_config"
+    if cfg["devices"][d].get("corners"):
+        return cfg["devices"][d]["corners"], "device_config"
+    return None, None
 
+
+def corners(run: Run, redo: bool = False, **_) -> dict:
+    """Record the user's corners for every series/device; nothing is estimated or checked.
+
+    Corners come from processing.yaml (series.<name>.corners.<d>, else devices.<d>.corners),
+    in stitched-image pixels. The stage also fixes each series/device's reference image
+    (the series' reference rule), so a missing corner set can name the image to pick on.
+    """
     require(run, "bgsub")
-    cfg, qc = run.cfg, run.cfg["qc"]
-    previous: Dict[str, Tuple[list, str]] = {}
-    rows, statuses = [], []
+    cfg = run.cfg
+    rows, missing = [], []
     for s in cfg["series"]:
         srec = run.series_record(s["name"])
         dev_recs = srec.setdefault("devices", {})
-        images = series_images(run, s)
+        images = None
         for d in cfgmod.series_devices(cfg, s):
-            dev = cfg["devices"][d]
             item = f"{s['name']}/{d}"
-            if s["corners"].get(d):
-                guess, gsrc = s["corners"][d], "series_config"
-            elif d in previous:
-                guess, gsrc = previous[d][0], f"previous_series:{previous[d][1]}"
-            elif dev.get("corners"):
-                guess, gsrc = dev["corners"], "device_config"
-            else:
-                run.escalate("corners", item, "No corner guess for this device.",
-                             f"Run pick-corners on a {d} image and set devices.{d}.corners.")
-                statuses.append("needs_human")
-                continue
-            dimg = images[images["dname"] == d]
-            if dimg.empty:
-                raise StageError(f"series {s['name']}: no images for device {d}")
-
-            ref_spec = s["reference"]
-            key = cfgmod.sha256_of({"guess": guess, "features": s["features"], "ref": ref_spec,
-                                    "dims": dev["dims"], "bgsub": run.stage("bgsub").get("finished"),
-                                    "code": code_id(run),
-                                    "qc": {k: v for k, v in qc.items() if k.startswith("corner")}})
             old = dev_recs.get(d, {})
-            if not redo and old.get("inputs_sha256") == key and old.get("corner_qc", {}).get("status") == "pass":
-                previous[d] = (old["corners"]["value"], s["name"])
-                rows.append({"item": item, "status": "pass", "cached": True})
-                statuses.append("pass")
-                continue
-
-            image, rule = pick_image(dimg, ref_spec, run.root)
-            feats = "chamber" if s["features"] == "all" else s["features"]
-            summary, offsets, history = cq.refine_corners(
-                image, guess, tuple(dev["dims"]), features=feats,
-                max_corner_shift_px=qc["corner_max_shift_px"],
-                max_residual_px=qc["corner_max_residual_px"], max_iter=qc["corner_max_iter"],
-            )
-            qdir = run.root / "qc" / "corners"
-            qdir.mkdir(parents=True, exist_ok=True)
-            offsets_csv = qdir / f"{s['name']}_{d}.csv"
-            offsets.to_csv(offsets_csv, index=False)
-
-            qc_summary = {k: v for k, v in summary.items() if k != "history"}
-            qc_summary["iterations"] = len(history)
-            qc_summary["first_shift_px"] = history[0].get("max_corner_shift_px")
-            rec = {"image": {"path": str(image), "rule": rule}, "corner_qc": qc_summary,
-                   "offsets_csv": str(offsets_csv), "inputs_sha256": key}
-            if summary["status"] == "pass":
-                final = [list(c) for c in summary["proposed_corners"]]
-                moved = np.abs(np.array(final) - np.array(guess)).max()
-                rec["corners"] = {"value": final, "source": "refit" if moved > 0 else gsrc,
-                                  "guess": guess, "guess_source": gsrc,
-                                  "max_shift_from_guess_px": float(moved)}
-                previous[d] = (final, s["name"])
-                run.close_escalations("corners", item)
-                statuses.append("pass")
+            img_key = cfgmod.sha256_of({"ref": s["reference"], "bgsub": run.stage("bgsub").get("finished"),
+                                        "code": code_id(run)})
+            if not redo and old.get("image", {}).get("key") == img_key and Path(old["image"]["path"]).exists():
+                image, rule = Path(old["image"]["path"]), old["image"]["rule"]
             else:
-                rec["corners"] = {"value": None, "guess": guess, "guess_source": gsrc}
-                run.escalate(
-                    "corners", item,
-                    f"corner check {summary['status']}: shift {summary.get('max_corner_shift_px')}, "
-                    f"residual {summary.get('residual_median_px')}, ring pass "
-                    f"{(summary.get('ring') or {}).get('pass')}",
-                    f"Run `pick-corners {image}` and set series.{s['name']}.corners.{d} "
-                    f"(or devices.{d}.corners) in processing.yaml, then re-run corners.",
-                )
-                statuses.append("needs_human")
-            dev_recs[d] = plain(rec)
-            rows.append({"item": item, "status": summary["status"], "image": Path(image).name,
-                         "shift_first_px": history[0].get("max_corner_shift_px"),
-                         "iterations": len(history),
-                         "corners": rec["corners"]["value"]})
-            run.log("corners", item=item, **plain(rec))
+                if images is None:
+                    images = series_images(run, s)
+                dimg = images[images["dname"] == d]
+                if dimg.empty:
+                    raise StageError(f"series {s['name']}: no images for device {d}")
+                image, rule = pick_image(dimg, s["reference"], run.root)
+            value, source = resolve_corners(cfg, s, d)
+            dev_recs[d] = plain({"image": {"path": str(image), "rule": rule, "key": img_key},
+                                 "corners": {"value": value, "source": source}})
+            if value is None:
+                missing.append(item)
+                run.escalate("corners", item, "No corners for this series/device.",
+                             f"Run `pick-corners {image}` and set series.{s['name']}.corners.{d} "
+                             f"(or devices.{d}.corners for every series) in processing.yaml, then rerun corners.")
+            else:
+                run.close_escalations("corners", item)
+            rows.append({"item": item, "corners": value, "source": source, "image": Path(image).name})
+            run.log("corners", item=item, corners=value, source=source, image=str(image))
 
-    status = "needs_human" if "needs_human" in statuses else "pass"
-    run.set_stage("corners", status)
+    status = "needs_human" if missing else "pass"
+    run.set_stage("corners", status, missing=missing)
     return result("corners", status, devices=rows)
 
 
@@ -750,4 +716,3 @@ STAGES: Dict[str, Callable[..., dict]] = {
     "preflight": preflight, "teststitch": teststitch, "stitch": stitch, "bgsub": bgsub,
     "corners": corners, "reference": reference, "map": map_,
 }
-DECISION_STAGES = ("corners",)

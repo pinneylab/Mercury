@@ -29,9 +29,10 @@ devices:
     setup: s2
     dims: [32, 56]                        # (columns, rows) of unit cells
     pinlist: <pinlist>.csv                # relative to root
-    corners: [[396, 537], [6623, 555], [395, 6877], [6634, 6878]]   # UL, UR, BL, BR (x, y); starting guess
+    corners: [[396, 537], [6623, 555], [395, 6877], [6634, 6878]]   # UL, UR, BL, BR (x, y) in stitched px, from
+                                                                    # pick-corners; default for every series
 
-series:                                   # processed in this order; corners carry forward per device
+series:                                   # processed in this order
   - name: button_quant
     identifiers: [<image identifier>, <image identifier>]
     features: button                      # chamber | button | all
@@ -41,7 +42,7 @@ series:                                   # processed in this order; corners car
     identifiers: [<series identifier>]
     features: chamber
     devices: [d2]                         # default: all devices
-    # corners: {d2: [[x, y], [x, y], [x, y], [x, y]]}   # optional per-series starting guess
+    # corners: {d2: [[x, y], [x, y], [x, y], [x, y]]}   # optional; replaces devices.d2.corners for this series
     reference:
       pick: max                           # brightest | first | last | max | min | image
       by: concentration                   # series_index.json metadata column (for max/min/first/last)
@@ -49,7 +50,3 @@ series:                                   # processed in this order; corners car
     save_summary_images: false
     output: standard_data.csv.bz2
 
-qc:                                       # gates; only the user changes these
-  corner_max_shift_px: 3.0                # proposed corner move that still counts as "pass"
-  corner_max_residual_px: 10.0            # gross lattice misfit (finder scatter is 4-7 px)
-  corner_max_iter: 3

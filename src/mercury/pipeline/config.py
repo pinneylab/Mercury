@@ -49,11 +49,6 @@ DEFAULTS: Dict[str, Any] = {
     },
     "devices": {},
     "series": [],
-    "qc": {
-        "corner_max_shift_px": 3.0,
-        "corner_max_residual_px": 10.0,
-        "corner_max_iter": 3,
-    },
 }
 
 SERIES_DEFAULTS = {
@@ -66,13 +61,11 @@ SERIES_DEFAULTS = {
 }
 
 # Keys the agent may change without asking (tier 1). Patterns use fnmatch on dotted
-# paths; series are addressed by name. Everything else (QC thresholds, features,
-# coerce_chamber_center, identifiers, background matching, which data are included)
-# needs the user.
+# paths; series are addressed by name. Everything else (stitching settings, corners,
+# features, coerce_chamber_center, identifiers, background matching, which data are
+# included) needs the user.
 AGENT_OVERRIDABLE = [
     "stitching.test_rasters",
-    "devices.*.corners",
-    "series.*.corners.*",
     "series.*.reference",
     "series.*.reference.pick",
     "series.*.reference.by",

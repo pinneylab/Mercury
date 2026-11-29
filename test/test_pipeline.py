@@ -70,7 +70,7 @@ def _write_config(path: Path, root: Path, **extra) -> Path:
 def test_config_defaults_and_validation(tmp_path):
     p = _write_config(tmp_path / "processing.yaml", tmp_path)
     cfg = cfgmod.load_config(p)
-    assert cfg["qc"]["corner_max_shift_px"] == 3.0
+    assert cfg["stitching"]["method"] == "cut" and "qc" not in cfg
     assert cfg["series"][0]["coerce_chamber_center"] is False
 
     bad = yaml.safe_load(p.read_text())
@@ -93,14 +93,18 @@ def test_agent_overrides_are_allowlisted_and_reasoned(tmp_path):
     assert yaml.safe_load(p.read_text())["series"][0]["reference"]["pick"] == "max"
 
     for key in ("qc.corner_max_shift_px", "series.nadh.features", "series.nadh.coerce_chamber_center",
-                "series.nadh.identifiers", "background.images"):
+                "series.nadh.identifiers", "background.images", "stitching.rotation"):
         with pytest.raises(cfgmod.ConfigError):
             cfgmod.add_override(p, key, 99, "trying")
+    # corners are the user's (picked with pick-corners), never the agent's
+    for key in ("devices.d1.corners", "series.nadh.corners.d1"):
+        with pytest.raises(cfgmod.ConfigError, match="may not override"):
+            cfgmod.add_override(p, key, [[1, 2], [3, 4], [5, 6], [7, 8]], "user said so")
     with pytest.raises(cfgmod.ConfigError):
-        cfgmod.add_override(p, "devices.d1.corners", [[1, 2], [3, 4], [5, 6], [7, 8]], "  ")
+        cfgmod.add_override(p, "series.nadh.reference.pick", "first", "  ")
     # overrides must still produce a valid config
     with pytest.raises(cfgmod.ConfigError):
-        cfgmod.add_override(p, "devices.d1.corners", [[1, 2]], "bad shape")
+        cfgmod.add_override(p, "series.nadh.reference.pick", "bogus", "bad value")
 
 
 # --------------------------------------------------------------------------- helpers
@@ -385,3 +389,69 @@ def test_calibration_report_hash_is_recorded(tmp_path, monkeypatch):
     rep.write_text("suggestion: {}\n")
     run, _ = _teststitch(cfg_path)
     assert run.resolved["stitching"]["calibration_report"]["sha256"] == stages.file_sha256(rep)
+
+
+# --------------------------------------------------------------------------- corners (lookup only)
+
+def _corners_run(tmp_path, monkeypatch, device_corners, series_corners=None):
+    """Run with bgsub marked done and series_images stubbed (two images, concentration 1 and 5)."""
+    root = tmp_path / "exp"
+    root.mkdir(parents=True)
+    _make_experiment(root)
+    p = _write_config(tmp_path / "processing.yaml", root)
+    cfg = yaml.safe_load(p.read_text())
+    cfg["devices"]["d1"]["corners"] = device_corners
+    if series_corners:
+        cfg["series"][0]["corners"] = {"d1": series_corners}
+    p.write_text(yaml.safe_dump(cfg))
+    imgs = [root / "raw_images/2026-01-01_00-00-00_series_A/img_0.tif",
+            root / "raw_images/2026-01-01_00-00-00_series_A/img_1.tif"]
+    for i in imgs:
+        i.touch()
+    calls = []
+
+    def fake_series_images(run, s):
+        calls.append(s["name"])
+        return pd.DataFrame({"dname": ["d1", "d1"], "image_path": [str(i) for i in imgs],
+                             "concentration": [1.0, 5.0]})
+
+    monkeypatch.setattr(stages, "series_images", fake_series_images)
+    run = Run(p)
+    run.set_stage("bgsub", "pass")
+    return run, p, imgs, calls
+
+
+CORNERS = [[1, 2], [30, 2], [1, 40], [30, 40]]
+
+
+def test_corners_use_device_default_and_series_override(tmp_path, monkeypatch):
+    run, _, imgs, _ = _corners_run(tmp_path, monkeypatch, CORNERS)
+    res = stages.corners(run)
+    assert res["status"] == "pass"
+    rec = run.series_record("nadh")["devices"]["d1"]
+    assert rec["corners"] == {"value": CORNERS, "source": "device_config"}
+    assert rec["image"]["path"] == str(imgs[1])  # reference rule: max concentration
+
+    override = [[2, 3], [31, 3], [2, 41], [31, 41]]
+    run, _, _, _ = _corners_run(tmp_path / "b", monkeypatch, CORNERS, override)
+    stages.corners(run)
+    assert run.series_record("nadh")["devices"]["d1"]["corners"] == {"value": override, "source": "series_config"}
+
+
+def test_missing_corners_ask_for_pick_corners_on_the_reference_image(tmp_path, monkeypatch):
+    run, p, imgs, calls = _corners_run(tmp_path, monkeypatch, None)
+    res = stages.corners(run)
+    assert res["status"] == "needs_human"
+    esc = run.resolved["escalations"][-1]
+    assert esc["item"] == "nadh/d1" and f"pick-corners {imgs[1]}" in esc["request"]
+    with pytest.raises(stages.StageError):
+        stages.reference(run)
+    run.save()
+
+    cfg = yaml.safe_load(p.read_text())
+    cfg["devices"]["d1"]["corners"] = CORNERS
+    p.write_text(yaml.safe_dump(cfg))
+    run = Run(p)
+    assert stages.corners(run)["status"] == "pass"
+    assert not [e for e in run.resolved["escalations"] if not e["resolved"]]
+    assert calls == ["nadh"]  # reference image reused, not re-picked
