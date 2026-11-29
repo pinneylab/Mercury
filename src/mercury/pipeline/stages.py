@@ -337,6 +337,32 @@ def _finish_preflight(run, errors, warnings, info) -> dict:
 
 # --------------------------------------------------------------------------- calibrate
 
+def stitch_test_raster(run: Run, stitcher, spec: str, parent: str, rotation: float, overlap: float,
+                       label: str) -> dict:
+    """Stitch one test raster the way the stitch stage would, into <root>/qc/test_stitches/.
+
+    label is "user" (processing.yaml parameters) or "final" (what calibrate resolved). Uses
+    the stitcher's apply_ff_correction column, so set the ff_correction mask on it first.
+    A failed stitch is reported in the returned record, not raised.
+    """
+    import mercury.stitching as stitching
+
+    rd = stitcher.raster_data
+    df = rd[rd["image_path_parent"] == run.root / parent]
+    width, height = (int(v) for v in df[["raster_width", "raster_height"]].iloc[0])
+    params = stitching.rastering.RasterParams(
+        float(overlap), size=stitching.TILE_SIZE, acqui_ori=tuple(run.cfg["acqui_origin"]),
+        rotation=float(rotation), dims=(width, height),
+        auto_ff=bool(df["apply_ff_correction"].iloc[0]), ff_type="BaSiC",
+    )
+    out = (run.root / "qc" / "test_stitches"
+           / f"{Path(parent).name}__{label}_rot{float(rotation):g}_ov{float(overlap):g}.tif")
+    ok, path, err = stitching.stitch_single_raster(
+        [str(p) for p in df["image_path"]], params, out, method=run.cfg["stitching"]["method"])
+    return {"raster": spec, "label": label, "path": str(path), "rotation": float(rotation),
+            "overlap": float(overlap), "flat_field": params.auto_ff, "ok": bool(ok), "error": err}
+
+
 def calibrate(run: Run, redo: bool = False, **_) -> dict:
     from mercury.stitching import ImageStitcher, rastering
 
@@ -355,6 +381,8 @@ def calibrate(run: Run, redo: bool = False, **_) -> dict:
     tests = []
     with captured(run, "calibrate"):
         stitcher = ImageStitcher(run.root)
+        rd = stitcher.raster_data  # same flat-field selection as the stitch stage
+        rd.loc[ff_mask(rd["image_path_parent"].map(str), st["ff_correction"]), "apply_ff_correction"] = True
         for spec in st["test_rasters"]:
             parent = resolve_raster(rasters, spec)
             nose = nose_str(rasters.loc[rasters["image_path_parent"] == parent, "nosepiece"]).iloc[0]
@@ -363,10 +391,17 @@ def calibrate(run: Run, redo: bool = False, **_) -> dict:
                 overlap=ov_user.get(nose), acqui_origin=tuple(cfg["acqui_origin"]),
                 max_residual_px=thr, min_inliers=min_inl, save_seams=True,
             )
-            tests.append({"spec": spec, "nosepiece": nose, "summary": summary, "seams": seams})
+            # Test stitch at the user's parameters, for eyeballing (no rotation given -> none).
+            stitches = []
+            if rot_user is not None:
+                stitches.append(stitch_test_raster(run, stitcher, spec, parent, rot_user,
+                                                   summary["overlap"], "user"))
+            tests.append({"spec": spec, "parent": parent, "nosepiece": nose, "summary": summary,
+                          "seams": seams, "stitches": stitches})
 
     measurable = [t for t in tests if t["summary"]["status"] != "unmeasurable"]
-    out = {"tests": [{"spec": t["spec"], "nosepiece": t["nosepiece"], **t["summary"]} for t in tests]}
+    out = {"tests": [{"spec": t["spec"], "nosepiece": t["nosepiece"], **t["summary"]} for t in tests],
+           "test_stitches": [s for t in tests for s in t["stitches"]]}
     if not measurable:
         run.resolved["stitching"] = plain(out)
         run.set_stage("calibrate", "needs_human", inputs_sha256=key)
@@ -409,6 +444,18 @@ def calibrate(run: Run, redo: bool = False, **_) -> dict:
         if not ok:
             failures.append(t["spec"])
 
+    # Test stitch at the resolved parameters too, unless the user stitch already used them.
+    # Informational only: the status below depends on seam residuals, not on these images.
+    with captured(run, "calibrate"):
+        for t in tests:
+            nose = t["nosepiece"]
+            ov = overlaps[nose]["value"] if nose in overlaps else t["summary"]["overlap"]
+            if not any(s["rotation"] == float(rotation["value"]) and s["overlap"] == float(ov)
+                       for s in t["stitches"]):
+                t["stitches"].append(stitch_test_raster(run, stitcher, t["spec"], t["parent"],
+                                                        rotation["value"], ov, "final"))
+    out["test_stitches"] = [s for t in tests for s in t["stitches"]]
+
     out.update({"rotation": rotation, "overlap_by_nosepiece": overlaps, "rescored": rescored})
     run.resolved["stitching"] = plain(out)
     unmeasurable = [t["spec"] for t in tests if t["summary"]["status"] == "unmeasurable"]
@@ -416,15 +463,17 @@ def calibrate(run: Run, redo: bool = False, **_) -> dict:
         status = "needs_human"
         run.escalate("calibrate", "stitching",
                      f"Seam residuals still > {thr} px after refit on: {failures}",
-                     "Inspect qc/seams/*.csv and test stitches; the rasters may disagree "
+                     "Inspect qc/seams/*.csv and qc/test_stitches/*.tif; the rasters may disagree "
                      "(different rotation per objective?) or have poor features.")
     else:
         status = "warn" if unmeasurable or rotation["source"] != "user" or \
             any(o["source"] == "refit" for o in overlaps.values()) else "pass"
         run.close_escalations("calibrate")
     run.set_stage("calibrate", status, inputs_sha256=key, unmeasurable=unmeasurable)
-    run.log("calibrate", rotation=rotation, overlaps=overlaps, rescored=rescored)
-    return result("calibrate", status, **{k: out[k] for k in ("rotation", "overlap_by_nosepiece", "rescored")},
+    run.log("calibrate", rotation=rotation, overlaps=overlaps, rescored=rescored,
+            test_stitches=out["test_stitches"])
+    return result("calibrate", status,
+                  **{k: out[k] for k in ("rotation", "overlap_by_nosepiece", "rescored", "test_stitches")},
                   unmeasurable=unmeasurable)
 
 

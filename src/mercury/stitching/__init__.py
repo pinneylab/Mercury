@@ -22,6 +22,9 @@ import warnings
 import fnmatch
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
+# Tile edge length (px) assumed by stitch_images; mercury-run calibrate's test stitches use the same.
+TILE_SIZE = 1600
+
 # load config with defaults, if exists
 config_path = Path(__file__).parent / "config.yaml"
 if config_path.exists():
@@ -464,7 +467,7 @@ class ImageStitcher:
         assert isinstance(self.raster_data, pd.DataFrame), 'Raster data has not been set.'
 
         # TODO: make this not hard-coded
-        SIZE = 1600
+        SIZE = TILE_SIZE
         raster_headers = ['image_path', 'image_path_parent', 'raster_index', 'x', 'y', 'z', 'frame_time', 'raster_width', 'raster_height', 'raster_overlap', 'raster_row_index', 'raster_col_index']
         stitched_image_data = []
 

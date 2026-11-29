@@ -198,3 +198,87 @@ def test_stage_requires_previous_stage(tmp_path):
     run = Run(_write_config(tmp_path / "processing.yaml", root))
     with pytest.raises(stages.StageError):
         stages.stitch(run)
+
+
+# --------------------------------------------------------------------------- calibrate test stitches
+
+TILE, OV_PX, THETA = 256, 24, 0.9  # cut pitch at overlap 0.1 is 256 - 2*int(12.8) = 232 = TILE - OV_PX
+
+
+def _add_textured_raster(root: Path, tmp: Path, name: str = "2026-01-01_00-00-03_d1_test_raster",
+                         dims=(3, 3)) -> str:
+    """Append a textured 3x3 raster (camera rotated by THETA, 10% overlap) to imaging.csv."""
+    from test_stitching_seams import _make_raster
+
+    tmp.mkdir()
+    refs = _make_raster(tmp, dims, (True, False), TILE, OV_PX, THETA)
+    parent = f"raw_images/{name}"
+    (root / parent).mkdir(parents=True)
+    rows = []
+    for i, ref in enumerate(refs):
+        # raster_data sorts tiles by (col, row); keep that order equal to the tile index
+        c, r = divmod(i, dims[1])
+        p = f"{parent}/Pos-{c:03d}_{r:03d}.tif"
+        Path(ref).rename(root / p)
+        rows.append({"image_path": p, "image_path_parent": parent, "setup": "S", "dname": "d1",
+                     "raster_width": dims[0], "raster_height": dims[1], "raster_overlap": 0.1,
+                     "raster_row_index": r, "raster_col_index": c, "lightsource": "uv",
+                     "channel": 5, "exposure": 500, "camera_mode": "dr", "binning": "2x2",
+                     "nosepiece": 4, "temp": np.nan, "hum": np.nan})
+    imaging = pd.concat([pd.read_csv(root / "imaging.csv"), pd.DataFrame(rows)], ignore_index=True)
+    imaging.to_csv(root / "imaging.csv", index=False)
+    return name
+
+
+def _calibrate(tmp_path, monkeypatch, rotation):
+    import mercury.stitching as stitching
+
+    monkeypatch.setattr(stitching, "TILE_SIZE", TILE)
+    root = tmp_path / "exp"
+    root.mkdir()
+    _make_experiment(root)
+    name = _add_textured_raster(root, tmp_path / "tiles")
+    run = Run(_write_config(tmp_path / "processing.yaml", root,
+                            stitching={"rotation": rotation, "test_rasters": [name]}))
+    assert stages.preflight(run)["status"] in stages.OK
+    return run, stages.calibrate(run)
+
+
+def test_calibrate_writes_user_test_stitch(tmp_path, monkeypatch):
+    run, res = _calibrate(tmp_path, monkeypatch, THETA)
+    assert res["status"] == "pass", res
+    (s,) = res["summary"]["test_stitches"]  # final == user parameters: no second stitch
+    assert s["label"] == "user" and s["ok"] and s["rotation"] == THETA and s["overlap"] == 0.1
+    assert s["flat_field"] is False
+    path = Path(s["path"])
+    assert path.parent == run.root / "qc" / "test_stitches" and path.exists()
+    assert io.imread(path).shape == (3 * (TILE - OV_PX), 3 * (TILE - OV_PX))
+    assert run.resolved["stitching"]["test_stitches"] == res["summary"]["test_stitches"]
+
+
+def test_calibrate_refit_adds_final_test_stitch(tmp_path, monkeypatch):
+    _, res = _calibrate(tmp_path, monkeypatch, 0.0)
+    assert res["status"] == "warn" and res["summary"]["rotation"]["source"] == "refit"
+    user, final = res["summary"]["test_stitches"]
+    assert user["label"] == "user" and user["rotation"] == 0.0
+    assert final["label"] == "final" and final["rotation"] == pytest.approx(THETA, abs=0.05)
+    assert Path(user["path"]).exists() and Path(final["path"]).exists()
+    assert user["path"] != final["path"]
+
+
+def test_calibrate_without_rotation_stitches_final_only(tmp_path, monkeypatch):
+    _, res = _calibrate(tmp_path, monkeypatch, None)
+    assert res["summary"]["rotation"]["source"] == "estimate"
+    (s,) = res["summary"]["test_stitches"]
+    assert s["label"] == "final" and s["ok"]
+
+
+def test_calibrate_status_ignores_test_stitch_failure(tmp_path, monkeypatch):
+    import mercury.stitching as stitching
+
+    monkeypatch.setattr(stitching, "stitch_single_raster",
+                        lambda raster, params, out, method="cut": (False, out, "boom"))
+    _, res = _calibrate(tmp_path, monkeypatch, THETA)
+    assert res["status"] == "pass"
+    (s,) = res["summary"]["test_stitches"]
+    assert s["ok"] is False and s["error"] == "boom"
