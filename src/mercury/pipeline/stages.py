@@ -4,10 +4,13 @@ Each stage takes a record.Run and returns a result dict
     {"stage": str, "status": "pass" | "warn" | "needs_human" | "fail", "summary": {...}}
 and records what it did in the resolved file and the log.
 
-Decision stages (calibrate, corners) choose parameters and may refit them within the
-QC gates; when they can't, they escalate (status needs_human) rather than guess.
-Execution stages (stitch, bgsub, reference, map) only consume resolved values, so a
-resolved file replays without any decisions being re-made.
+The decision stage (corners) chooses parameters and may refit them within the QC
+gates; when it can't, it escalates (status needs_human) rather than guess. Stitching
+parameters are never estimated here: teststitch stitches the test rasters with the
+user's rotation/overlaps and waits for a person to approve them (`mercury-run approve`);
+estimating them is the separate, experimental mercury.calibration tool. Execution
+stages (stitch, bgsub, reference, map) only consume resolved values, so a resolved
+file replays without any decisions being re-made.
 
 Every stage skips itself when its inputs (hashed) are unchanged since its last
 successful run, unless redo=True.
@@ -30,7 +33,7 @@ from mercury.pipeline import config as cfgmod
 from mercury.pipeline.record import Run, file_sha256, now, plain
 
 OK = ("pass", "warn")
-ORDER = ["preflight", "calibrate", "stitch", "bgsub", "corners", "reference", "map"]
+ORDER = ["preflight", "teststitch", "stitch", "bgsub", "corners", "reference", "map"]
 
 
 class StageError(RuntimeError):
@@ -74,11 +77,15 @@ def require(run: Run, *stages: str) -> None:
             raise StageError(f"Stage '{s}' has not passed (status: {st or 'not run'}). Run it first.")
 
 
-def load_imaging(run: Run) -> pd.DataFrame:
-    path = run.root / "imaging.csv"
+def load_imaging_csv(root: Path) -> pd.DataFrame:
+    path = Path(root) / "imaging.csv"
     if not path.exists():
         raise StageError(f"{path} not found")
     return pd.read_csv(path)
+
+
+def load_imaging(run: Run) -> pd.DataFrame:
+    return load_imaging_csv(run.root)
 
 
 def raster_table(imaging: pd.DataFrame) -> pd.DataFrame:
@@ -278,7 +285,7 @@ def preflight(run: Run, **_) -> dict:
     # test rasters
     st = cfg["stitching"]
     if not st["test_rasters"]:
-        errors.append("stitching.test_rasters is empty; calibrate needs at least one raster per objective")
+        errors.append("stitching.test_rasters is empty; teststitch needs at least one raster per objective")
     tested_nose = set()
     for spec in st["test_rasters"]:
         try:
@@ -289,6 +296,9 @@ def preflight(run: Run, **_) -> dict:
     used_nose = set(nose_str(rasters.loc[rasters["image_path_parent"].isin(used), "nosepiece"]))
     if used_nose - tested_nose:
         warnings.append(f"no test raster for objective(s) {sorted(used_nose - tested_nose)} used by series")
+    rep = calibration_report_path(run)
+    if rep is not None and not rep.exists():
+        errors.append(f"stitching.calibration_report {rep} not found")
 
     # background matching (on raster-level settings, as BackgroundSubtractor will see them)
     t = rasters.copy()
@@ -335,146 +345,135 @@ def _finish_preflight(run, errors, warnings, info) -> dict:
     return result("preflight", status, errors=errors, warnings=warnings, **info)
 
 
-# --------------------------------------------------------------------------- calibrate
+# --------------------------------------------------------------------------- teststitch
 
-def stitch_test_raster(run: Run, stitcher, spec: str, parent: str, rotation: float, overlap: float,
-                       label: str) -> dict:
-    """Stitch one test raster the way the stitch stage would, into <root>/qc/test_stitches/.
+REVIEW_REQUEST = (
+    "A person must look at {paths}. Approve if tiles meet cleanly (no doubled, cut or "
+    "offset chambers at tile borders) and the device outline is continuous: run "
+    "`mercury-run approve --config {config}` in a terminal. Otherwise change "
+    "stitching.rotation / stitching.overlap_by_nosepiece / acqui_origin in processing.yaml "
+    "and rerun teststitch. (Experimental helper for a first guess: python -m mercury.calibration.)"
+)
 
-    label is "user" (processing.yaml parameters) or "final" (what calibrate resolved). Uses
-    the stitcher's apply_ff_correction column, so set the ff_correction mask on it first.
-    A failed stitch is reported in the returned record, not raised.
+
+def teststitch_key(run: Run) -> str:
+    """Hash of everything that decides how rasters are stitched, and which test rasters show it.
+
+    An approval holds only for this key: changing any of these (or the Mercury code)
+    voids it, and both `approve` and `stitch` refuse until teststitch is rerun.
     """
-    import mercury.stitching as stitching
-
-    rd = stitcher.raster_data
-    df = rd[rd["image_path_parent"] == run.root / parent]
-    width, height = (int(v) for v in df[["raster_width", "raster_height"]].iloc[0])
-    params = stitching.rastering.RasterParams(
-        float(overlap), size=stitching.TILE_SIZE, acqui_ori=tuple(run.cfg["acqui_origin"]),
-        rotation=float(rotation), dims=(width, height),
-        auto_ff=bool(df["apply_ff_correction"].iloc[0]), ff_type="BaSiC",
-    )
-    out = (run.root / "qc" / "test_stitches"
-           / f"{Path(parent).name}__{label}_rot{float(rotation):g}_ov{float(overlap):g}.tif")
-    ok, path, err = stitching.stitch_single_raster(
-        [str(p) for p in df["image_path"]], params, out, method=run.cfg["stitching"]["method"])
-    return {"raster": spec, "label": label, "path": str(path), "rotation": float(rotation),
-            "overlap": float(overlap), "flat_field": params.auto_ff, "ok": bool(ok), "error": err}
+    st = run.cfg["stitching"]
+    return cfgmod.sha256_of({
+        "stitching": {k: st[k] for k in ("rotation", "overlap_by_nosepiece", "test_rasters",
+                                         "ff_correction", "method")},
+        "acqui_origin": run.cfg["acqui_origin"], "code": code_id(run),
+    })
 
 
-def calibrate(run: Run, redo: bool = False, **_) -> dict:
-    from mercury.stitching import ImageStitcher, rastering
+def calibration_report_path(run: Run) -> Optional[Path]:
+    """stitching.calibration_report resolved against root (None if unset)."""
+    rep = run.cfg["stitching"].get("calibration_report")
+    if not rep:
+        return None
+    p = Path(rep).expanduser()
+    return p if p.is_absolute() else run.root / p
+
+
+def teststitch(run: Run, redo: bool = False, **_) -> dict:
+    """Stitch the test rasters with the user's settings and wait for a person's approval.
+
+    No parameters are estimated here: rotation and overlaps come from processing.yaml.
+    Always ends in needs_human until `mercury-run approve` records the approval.
+    """
+    from mercury.stitching import ImageStitcher
 
     require(run, "preflight")
-    cfg, st, qc = run.cfg, run.cfg["stitching"], run.cfg["qc"]
-    key = cfgmod.sha256_of({"stitching": st, "acqui_origin": cfg["acqui_origin"], "code": code_id(run),
-                            "qc": {k: v for k, v in qc.items() if k.startswith("seam")}})
-    if unchanged(run, "calibrate", key, redo):
-        return result("calibrate", run.stage("calibrate")["status"], cached=True, **run.resolved.get("stitching", {}))
+    cfg, st = run.cfg, run.cfg["stitching"]
+    key = teststitch_key(run)
+    rec = run.stage("teststitch")
+    if (not redo and rec.get("inputs_sha256") == key and rec.get("status") in ("pass", "needs_human")
+            and all(s["ok"] and Path(s["path"]).exists() for s in rec.get("test_stitches", []))):
+        return result("teststitch", rec["status"], cached=True, approved=rec.get("approved"),
+                      **run.resolved.get("stitching", {}))
 
-    thr, min_inl = qc["seam_max_residual_px"], qc["seam_min_inliers"]
+    rotation = float(st["rotation"])
     ov_user = {str(k): float(v) for k, v in (st["overlap_by_nosepiece"] or {}).items()}
     rasters = raster_table(load_imaging(run))
-    rot_user = st["rotation"]
-
-    tests = []
-    with captured(run, "calibrate"):
+    stitches = []
+    with captured(run, "teststitch") as logfile:
         stitcher = ImageStitcher(run.root)
         rd = stitcher.raster_data  # same flat-field selection as the stitch stage
         rd.loc[ff_mask(rd["image_path_parent"].map(str), st["ff_correction"]), "apply_ff_correction"] = True
         for spec in st["test_rasters"]:
             parent = resolve_raster(rasters, spec)
-            nose = nose_str(rasters.loc[rasters["image_path_parent"] == parent, "nosepiece"]).iloc[0]
-            summary, seams = stitcher.check_stitching_params(
-                run.root / parent, rotation=rot_user if rot_user is not None else 0.0,
-                overlap=ov_user.get(nose), acqui_origin=tuple(cfg["acqui_origin"]),
-                max_residual_px=thr, min_inliers=min_inl, save_seams=True,
-            )
-            # Test stitch at the user's parameters, for eyeballing (no rotation given -> none).
-            stitches = []
-            if rot_user is not None:
-                stitches.append(stitch_test_raster(run, stitcher, spec, parent, rot_user,
-                                                   summary["overlap"], "user"))
-            tests.append({"spec": spec, "parent": parent, "nosepiece": nose, "summary": summary,
-                          "seams": seams, "stitches": stitches})
+            row = rasters.loc[rasters["image_path_parent"] == parent].iloc[0]
+            nose = nose_str(pd.Series([row["nosepiece"]])).iloc[0]
+            ov = ov_user.get(nose, float(row["raster_overlap"]))
+            out = run.root / "qc" / "test_stitches" / f"{Path(parent).name}__rot{rotation:g}_ov{ov:g}.tif"
+            ok, path, err = stitcher.stitch_raster(run.root / parent, rotation, out, overlap=ov,
+                                                   acqui_origin=tuple(cfg["acqui_origin"]), method=st["method"])
+            ff = bool(rd.loc[rd["image_path_parent"] == run.root / parent, "apply_ff_correction"].iloc[0])
+            stitches.append({"raster": spec, "nosepiece": nose, "path": str(path), "rotation": rotation,
+                             "overlap": ov, "overlap_source": "user" if nose in ov_user else "imaging_csv",
+                             "flat_field": ff, "ok": bool(ok), "error": err})
 
-    measurable = [t for t in tests if t["summary"]["status"] != "unmeasurable"]
-    out = {"tests": [{"spec": t["spec"], "nosepiece": t["nosepiece"], **t["summary"]} for t in tests],
-           "test_stitches": [s for t in tests for s in t["stitches"]]}
-    if not measurable:
-        run.resolved["stitching"] = plain(out)
-        run.set_stage("calibrate", "needs_human", inputs_sha256=key)
-        run.escalate("calibrate", "test_rasters", "No test raster had enough usable seams.",
-                     "Choose test rasters with visible features (brightfield, button quant, high NADH) "
-                     "and set stitching.test_rasters (agent may override this key).")
-        return result("calibrate", "needs_human", **out)
-
-    # rotation: keep the user's unless any test raster's along-seam residual fails
-    rotation = {"value": rot_user, "source": "user", "user_value": rot_user}
-    if rot_user is None or any(t["summary"]["along_median_abs"] > thr for t in measurable):
-        est = float(np.median([t["summary"]["rotation_estimate"] for t in measurable]))
-        rotation = {"value": round(est, 4), "source": "estimate" if rot_user is None else "refit",
-                    "user_value": rot_user,
-                    "reason": "no rotation given" if rot_user is None else
-                    f"along-seam median residual > {thr} px at user rotation"}
-
-    # overlap per objective: keep unless the across-seam residual fails
-    overlaps = {}
-    for nose in sorted({t["nosepiece"] for t in measurable}):
-        group = [t for t in measurable if t["nosepiece"] == nose]
-        current = group[0]["summary"]["overlap"]
-        src = "user" if nose in ov_user else "imaging_csv"
-        entry = {"value": current, "source": src, "user_value": current}
-        if any(t["summary"]["across_median_abs"] > thr for t in group):
-            est = float(np.median([t["summary"]["overlap_estimate"] for t in group]))
-            entry = {"value": round(est, 5), "source": "refit", "user_value": current,
-                     "reason": f"across-seam median residual > {thr} px at overlap {current}"}
-        overlaps[nose] = entry
-
-    # rescore every measurable test raster at the chosen parameters
-    failures = []
-    rescored = []
-    for t in measurable:
-        sc = rastering.score_seams(t["seams"], rotation["value"], overlaps[t["nosepiece"]]["value"])
-        ok = max(sc["along_median_abs"], sc["across_median_abs"]) <= thr
-        rescored.append({"spec": t["spec"], "nosepiece": t["nosepiece"], "pass": ok,
-                         "along_median_abs": sc["along_median_abs"],
-                         "across_median_abs": sc["across_median_abs"]})
-        if not ok:
-            failures.append(t["spec"])
-
-    # Test stitch at the resolved parameters too, unless the user stitch already used them.
-    # Informational only: the status below depends on seam residuals, not on these images.
-    with captured(run, "calibrate"):
-        for t in tests:
-            nose = t["nosepiece"]
-            ov = overlaps[nose]["value"] if nose in overlaps else t["summary"]["overlap"]
-            if not any(s["rotation"] == float(rotation["value"]) and s["overlap"] == float(ov)
-                       for s in t["stitches"]):
-                t["stitches"].append(stitch_test_raster(run, stitcher, t["spec"], t["parent"],
-                                                        rotation["value"], ov, "final"))
-    out["test_stitches"] = [s for t in tests for s in t["stitches"]]
-
-    out.update({"rotation": rotation, "overlap_by_nosepiece": overlaps, "rescored": rescored})
-    run.resolved["stitching"] = plain(out)
-    unmeasurable = [t["spec"] for t in tests if t["summary"]["status"] == "unmeasurable"]
-    if failures:
-        status = "needs_human"
-        run.escalate("calibrate", "stitching",
-                     f"Seam residuals still > {thr} px after refit on: {failures}",
-                     "Inspect qc/seams/*.csv and qc/test_stitches/*.tif; the rasters may disagree "
-                     "(different rotation per objective?) or have poor features.")
+    rep = calibration_report_path(run)
+    run.resolved["stitching"] = plain({
+        "rotation": {"value": rotation, "source": "user"},
+        "overlap_by_nosepiece": {n: {"value": v, "source": "user"} for n, v in ov_user.items()},
+        "acqui_origin": cfg["acqui_origin"],
+        "test_stitches": stitches,
+        "calibration_report": {"path": str(rep), "sha256": file_sha256(rep)} if rep else None,
+    })
+    failed = [s for s in stitches if not s["ok"]]
+    if failed:
+        run.escalate("teststitch", "review",
+                     f"Test stitch failed for {[s['raster'] for s in failed]}: {failed[0]['error']}",
+                     f"Check the raster (missing tiles?) or choose other stitching.test_rasters, "
+                     f"then rerun teststitch. Library output: {logfile}")
     else:
-        status = "warn" if unmeasurable or rotation["source"] != "user" or \
-            any(o["source"] == "refit" for o in overlaps.values()) else "pass"
-        run.close_escalations("calibrate")
-    run.set_stage("calibrate", status, inputs_sha256=key, unmeasurable=unmeasurable)
-    run.log("calibrate", rotation=rotation, overlaps=overlaps, rescored=rescored,
-            test_stitches=out["test_stitches"])
-    return result("calibrate", status,
-                  **{k: out[k] for k in ("rotation", "overlap_by_nosepiece", "rescored", "test_stitches")},
-                  unmeasurable=unmeasurable)
+        run.escalate("teststitch", "review",
+                     f"Test stitches written at rotation {rotation:g} "
+                     f"({', '.join(f'nosepiece {s['nosepiece']}: overlap {s['overlap']:g}' for s in stitches)}); "
+                     "a person must review them before stitching.",
+                     REVIEW_REQUEST.format(paths=", ".join(s["path"] for s in stitches), config=run.config_path))
+    run.set_stage("teststitch", "needs_human", inputs_sha256=key, test_stitches=stitches,
+                  approved=None, log=str(logfile))
+    run.log("teststitch", rotation=rotation, overlaps=ov_user, test_stitches=stitches)
+    return result("teststitch", "needs_human", rotation=rotation, overlap_by_nosepiece=ov_user,
+                  test_stitches=stitches)
+
+
+def pending_teststitch(run: Run) -> dict:
+    """The teststitch record, if its images can be approved now; raises StageError otherwise.
+
+    Refuses if teststitch has not run, any test stitch failed or is missing, or the
+    stitching settings / Mercury code changed since the images were made.
+    """
+    rec = run.stage("teststitch")
+    if not rec:
+        raise StageError("teststitch has not run; there is nothing to approve.")
+    if rec.get("inputs_sha256") != teststitch_key(run):
+        raise StageError("Stitching settings or Mercury code changed since these test stitches were made. "
+                         "Rerun teststitch and review the new images.")
+    stitches = rec.get("test_stitches") or []
+    bad = [s["raster"] for s in stitches if not s["ok"] or not Path(s["path"]).exists()]
+    if not stitches or bad:
+        raise StageError(f"Test stitches missing or failed ({bad or 'none written'}); rerun teststitch.")
+    return rec
+
+
+def approve_teststitch(run: Run, approver: Optional[str] = None) -> dict:
+    """Record a person's approval of the current test stitches (`mercury-run approve`)."""
+    rec = pending_teststitch(run)
+    if rec.get("status") == "pass" and rec.get("approved"):
+        return rec["approved"]
+    approved = {"at": now(), "by": approver, "images": [s["path"] for s in rec["test_stitches"]]}
+    keep = {k: v for k, v in rec.items() if k not in ("status", "finished", "mercury_commit", "mercury_dirty", "approved")}
+    run.set_stage("teststitch", "pass", **keep, approved=approved)
+    run.close_escalations("teststitch")
+    run.log("approve", stage="teststitch", **approved)
+    return approved
 
 
 # --------------------------------------------------------------------------- stitch / bgsub
@@ -482,7 +481,10 @@ def calibrate(run: Run, redo: bool = False, **_) -> dict:
 def stitch(run: Run, redo: bool = False, overwrite: bool = False, **_) -> dict:
     from mercury.stitching import ImageStitcher
 
-    require(run, "calibrate")
+    require(run, "teststitch")
+    if run.stage("teststitch").get("inputs_sha256") != teststitch_key(run):
+        raise StageError("Stitching settings or Mercury code changed since the test stitches were approved. "
+                         "Rerun teststitch and approve the new images.")
     cfg, st = run.cfg, run.cfg["stitching"]
     res = run.resolved["stitching"]
     rotation = res["rotation"]["value"]
@@ -745,7 +747,7 @@ def map_(run: Run, redo: bool = False, overwrite: bool = False, **_) -> dict:
 
 
 STAGES: Dict[str, Callable[..., dict]] = {
-    "preflight": preflight, "calibrate": calibrate, "stitch": stitch, "bgsub": bgsub,
+    "preflight": preflight, "teststitch": teststitch, "stitch": stitch, "bgsub": bgsub,
     "corners": corners, "reference": reference, "map": map_,
 }
-DECISION_STAGES = ("calibrate", "corners")
+DECISION_STAGES = ("corners",)

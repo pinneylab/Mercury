@@ -22,7 +22,7 @@ import warnings
 import fnmatch
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
-# Tile edge length (px) assumed by stitch_images; mercury-run calibrate's test stitches use the same.
+# Tile edge length (px) assumed by stitch_images; stitch_raster (test stitches) uses the same.
 TILE_SIZE = 1600
 
 # load config with defaults, if exists
@@ -437,6 +437,49 @@ class ImageStitcher:
             'seams_csv': None if seams_csv is None else str(seams_csv),
         }
         return summary, seams
+
+    def stitch_raster(
+        self,
+        raster_path: Union[Path, str],
+        rotation: float,
+        outpath: Union[Path, str],
+        overlap: Optional[float] = None,
+        acqui_origin: Tuple[bool, bool] = (True, False),
+        method: str = "cut",
+    ) -> Tuple[bool, Path, Optional[str]]:
+        """Stitch one raster to `outpath` exactly as stitch_images would.
+
+        Uses this stitcher's raster_data for tile order, dims and apply_ff_correction
+        (set that column first to match a run's flat-field selection).
+
+        Args:
+            raster_path (Path or str): Raster directory (absolute, as in raster_data).
+            rotation (float): Tile rotation in degrees.
+            outpath (Path or str): Output TIF path.
+            overlap (float, optional): Overlap fraction. Defaults to the raster's
+                raster_overlap in imaging.csv, as stitch_images uses.
+            acqui_origin (tuple[bool, bool], optional): Acquisition origin flags.
+            method (str, optional): Stitching method. Default 'cut'.
+
+        Returns:
+            (success, output path, error message or None), as stitch_single_raster.
+        """
+        raster_path = Path(raster_path)
+        df = self.raster_data[self.raster_data['image_path_parent'] == raster_path]
+        if df.empty:
+            raise ValueError(f"No raster data found for {raster_path}")
+        overlap_csv, width, height, ff = df[
+            ['raster_overlap', 'raster_width', 'raster_height', 'apply_ff_correction']].iloc[0]
+        params = rastering.RasterParams(
+            float(overlap_csv) if overlap is None else float(overlap),
+            size=TILE_SIZE,
+            acqui_ori=tuple(acqui_origin),
+            rotation=float(rotation),
+            dims=(int(width), int(height)),
+            auto_ff=bool(ff),
+            ff_type='BaSiC',
+        )
+        return stitch_single_raster([str(p) for p in df['image_path']], params, Path(outpath), method=method)
 
     # TODO: consider implementing stitch_images as a dispatcher
     # to appropriate serial or parallel method based on n_workers

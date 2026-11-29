@@ -9,12 +9,15 @@ n_workers: null                           # null = auto (CPU and ~50% RAM)
 output_dir: processed                     # outputs go to <root>/<output_dir>/
 
 stitching:
-  rotation: 0.98                          # global rotation guess (deg); null = estimate from test rasters
+  rotation: 0.98                          # required (deg); used as-is. Check it: `mercury-run teststitch`, then a
+                                          # person runs `mercury-run approve`. A first guess (experimental):
+                                          # python -m mercury.calibration --config processing.yaml
   overlap_by_nosepiece: {}                # e.g. {4: 0.12}; default is raster_overlap from imaging.csv
-  test_rasters:                           # >= 1 raster per objective, with visible features
-    - <raster dir name under raw_images/>
+  test_rasters:                           # >= 1 raster per objective, with visible, non-repeating features
+    - <raster dir name under raw_images/> # (device edge, brightfield, button quant, high NADH)
   ff_correction: []                       # raster dir-name globs that get flat-field correction
   method: cut
+  calibration_report: null                # optional: report.yaml from mercury.calibration (relative to root); hash recorded
 
 background:
   images: '*background*'                  # glob, or a list of globs/names; must give one background per settings group
@@ -47,8 +50,6 @@ series:                                   # processed in this order; corners car
     output: standard_data.csv.bz2
 
 qc:                                       # gates; only the user changes these
-  seam_max_residual_px: 1.0               # median |seam residual| along and across
-  seam_min_inliers: 5
   corner_max_shift_px: 3.0                # proposed corner move that still counts as "pass"
   corner_max_residual_px: 10.0            # gross lattice misfit (finder scatter is 4-7 px)
   corner_max_iter: 3

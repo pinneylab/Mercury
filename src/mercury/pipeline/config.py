@@ -41,6 +41,7 @@ DEFAULTS: Dict[str, Any] = {
         "test_rasters": [],
         "ff_correction": [],
         "method": "cut",
+        "calibration_report": None,
     },
     "background": {
         "images": "*background*",
@@ -49,8 +50,6 @@ DEFAULTS: Dict[str, Any] = {
     "devices": {},
     "series": [],
     "qc": {
-        "seam_max_residual_px": 1.0,
-        "seam_min_inliers": 5,
         "corner_max_shift_px": 3.0,
         "corner_max_residual_px": 10.0,
         "corner_max_iter": 3,
@@ -214,8 +213,14 @@ def validate(cfg: dict) -> None:
         errs.append("acqui_origin must be [bool, bool]")
 
     st = cfg["stitching"]
-    if st.get("rotation") is not None and not isinstance(st["rotation"], (int, float)):
-        errs.append("stitching.rotation must be a number or null")
+    rot = st.get("rotation")
+    if rot is None or isinstance(rot, bool) or not isinstance(rot, (int, float)):
+        errs.append("stitching.rotation is required (degrees): the pipeline stitches with exactly this "
+                    "value. Check it with `mercury-run teststitch`; for a first guess try the "
+                    "experimental `python -m mercury.calibration`.")
+    rep = st.get("calibration_report")
+    if rep is not None and not isinstance(rep, str):
+        errs.append("stitching.calibration_report must be a path (relative to root) or null")
     if not isinstance(st.get("test_rasters"), list):
         errs.append("stitching.test_rasters must be a list")
     for k, v in (st.get("overlap_by_nosepiece") or {}).items():

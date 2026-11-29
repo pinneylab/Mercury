@@ -3,9 +3,10 @@
     python -m mercury.pipeline <command> --config processing.yaml [options]
 
 Commands
-    preflight | calibrate | stitch | bgsub | corners | reference | map   run one stage
+    preflight | teststitch | stitch | bgsub | corners | reference | map   run one stage
     all          run stages in order, stopping at the first that does not pass
     status       show stage states and open escalations
+    approve      a person approves the teststitch images (interactive terminal only)
     override     record an agent override (allowlisted keys only, reason required)
     note         append a free-text note to the log
     template     print a starter processing.yaml
@@ -17,6 +18,7 @@ The last stdout line of every command is `RESULT <json>` for machine parsing.
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import sys
 import traceback
@@ -26,7 +28,7 @@ import yaml
 
 from mercury.pipeline import config as cfgmod
 from mercury.pipeline.record import Run, plain
-from mercury.pipeline.stages import ORDER, STAGES, StageError
+from mercury.pipeline.stages import ORDER, STAGES, StageError, approve_teststitch, pending_teststitch
 
 EXIT = {"pass": 0, "warn": 0, "needs_human": 2, "fail": 1}
 
@@ -84,10 +86,45 @@ def cmd_status(run: Run) -> dict:
             "open_escalations": open_esc, "next": nxt}
 
 
+def cmd_approve(run: Run) -> int:
+    """Interactive approval of the test stitches. Refuses without a terminal."""
+    if not sys.stdin.isatty():
+        msg = ("approve must be run by a person in an interactive terminal: it records that a person "
+               "inspected the test stitches. (Agents: relay the teststitch request to the user.)")
+        print(msg)
+        run.log("approve_refused", reason="stdin is not a terminal")
+        _emit({"command": "approve", "status": "refused", "error": msg})
+        return 2
+    try:
+        rec = pending_teststitch(run)
+    except StageError as e:
+        print(str(e))
+        _emit({"command": "approve", "status": "refused", "error": str(e)})
+        return 2
+    if rec.get("status") == "pass" and rec.get("approved"):
+        print(f"already approved at {rec['approved']['at']}")
+        _emit({"command": "approve", "status": "pass", "approved": rec["approved"]})
+        return 0
+    print("Test stitches to approve:")
+    for s in rec["test_stitches"]:
+        print(f"  {s['path']}\n      rotation {s['rotation']:g}, overlap {s['overlap']:g} "
+              f"({s['overlap_source']}), flat-field {s['flat_field']}")
+    answer = input("Type 'approve' if you inspected these images and the tiles meet cleanly: ")
+    if answer.strip().lower() != "approve":
+        print("not approved")
+        _emit({"command": "approve", "status": "refused", "error": "not confirmed"})
+        return 2
+    approved = approve_teststitch(run, approver=getpass.getuser())
+    run.save()
+    print(f"approved at {approved['at']}; next: stitch")
+    _emit({"command": "approve", "status": "pass", "approved": approved})
+    return 0
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="mercury-run", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=ORDER + ["all", "status", "override", "note", "template"])
+    p.add_argument("command", choices=ORDER + ["all", "status", "approve", "override", "note", "template"])
     p.add_argument("--config", type=Path, help="processing.yaml")
     p.add_argument("--redo", action="store_true", help="re-run even if inputs are unchanged")
     p.add_argument("--overwrite", action="store_true",
@@ -129,6 +166,9 @@ def main(argv=None) -> int:
         print(f"override recorded: {entry['key']} = {entry['value']!r}")
         _emit({"command": "override", "status": "pass", **entry})
         return 0
+
+    if args.command == "approve":
+        return cmd_approve(run)
 
     if args.command == "note":
         run.log("note", text=args.reason or "")

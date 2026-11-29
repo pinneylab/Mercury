@@ -28,8 +28,9 @@ conda run --no-capture-output -n mercury python -m mercury.pipeline <command> --
 ```
 (`mercury-run <command> ...` is equivalent once the package is reinstalled.)
 
-Commands: `preflight`, `calibrate`, `stitch`, `bgsub`, `corners`, `reference`, `map`,
-`all` (in order, stops at the first non-pass), `status`, `override`, `note`, `template`.
+Commands: `preflight`, `teststitch`, `stitch`, `bgsub`, `corners`, `reference`, `map`,
+`all` (in order, stops at the first non-pass), `status`, `approve` (people only, see
+below), `override`, `note`, `template`.
 
 The last stdout line is always `RESULT {json}`. Exit code: **0** pass/warn, **2** needs a
 human, **1** error. Library output goes to `<root>/qc/logs/`, not the terminal. Read
@@ -40,22 +41,31 @@ those logs only when diagnosing a failure.
 1. **No config yet?** Run `template` and draft `processing.yaml` with the user. Fill in only
    what is in their notebook, their old `process.ipynb`, or the data folder (imaging.csv,
    series_index.json). Do not invent corners, rotation, or which images are references;
-   ask. Test rasters should have visible features (button quant, brightfield, high NADH),
-   one or more per objective (nosepiece).
+   ask. `stitching.rotation` is required and comes from the user (their notebook or a
+   previous experiment on the same setup); never pick one yourself. Test rasters should
+   have visible, non-repeating features (device edge, brightfield, button quant), one or
+   more per objective (nosepiece).
 2. `status` to see where things stand.
 3. `preflight`. Fix nothing yourself; relay errors (ambiguous backgrounds, unknown
    identifiers, missing pinlist) to the user.
-4. Run the remaining stages one at a time (or `all`). After each, read the `RESULT` line:
+4. **teststitch always stops for the user.** It writes test stitches to
+   `<root>/qc/test_stitches/` and exits 2. Give the user the image paths and the request
+   verbatim, then stop. Only a person approves, with `mercury-run approve` in their own
+   terminal (it refuses without one). Never run `approve`, never try to get around it, and
+   do not judge the images yourself in their place. If the user says the stitches look
+   wrong, the fix is their edit to `stitching.rotation` / `overlap_by_nosepiece` /
+   `acqui_origin`, followed by `teststitch` again.
+5. Run the remaining stages one at a time (or `all`). After each, read the `RESULT` line:
    - **pass**: continue.
    - **warn**: continue, and include the warning in your report.
    - **needs_human** (exit 2): stop. Report the escalation's `reason` and `request`
      verbatim (e.g. "Run `pick-corners <image>` and set ..."). Do not work around it.
    - **fail** (exit 1): read `error`. If it is a prerequisite, input, or overwrite problem,
      tell the user. If it is a code error (traceback), report it; do not patch Mercury.
-5. **Before `map`:** proceed on your own only if every earlier stage is `pass` (not `warn`)
+6. **Before `map`:** proceed on your own only if every earlier stage is `pass` (not `warn`)
    and you made no overrides in this session. Otherwise summarize what was decided (see
    Reporting) and ask the user to approve before running `map`.
-6. Finish with the report below.
+7. Finish with the report below.
 
 Stages skip themselves when their inputs (including the Mercury code version) are
 unchanged; use `--redo` only to recompute deliberately.
@@ -74,8 +84,11 @@ Allowed keys (the CLI refuses everything else):
   picked and gave you. Never type in corners you estimated yourself; the `corners` stage
   refines guesses automatically.
 
-The calibrate and corners stages already refit rotation, overlap and corners within the
-QC gates. You do not need to, and must not, tune those by hand.
+The corners stage already refits corners within the QC gates. Stitching parameters are
+not estimated by the pipeline at all: rotation and overlaps are the user's, checked by
+eye via teststitch. Do not tune them, and do not suggest values from your own analysis.
+`python -m mercury.calibration` is an experimental helper the user may run for a first
+guess; run it only if they ask, and present its output as a suggestion to check.
 
 Use `note --reason "<text>"` to log any judgement call that is not an override.
 
@@ -85,6 +98,7 @@ Use `note --reason "<text>"` to log any judgement call that is not an override.
 - `features`, `coerce_chamber_center`, `identifiers`, `devices`, background matching,
   excluding images or series: anything that changes which data are reported, or how.
 - `--overwrite` (replacing outputs not made by this record, e.g. a hand-run stitch).
+- Any stitching setting (`stitching.*`, `acqui_origin`).
 - `--allow-dirty` (running with uncommitted Mercury changes). Acceptable for a test run
   the user asked for; say so in the report.
 - Re-running a stage whose outputs were already used downstream in the notebook.
@@ -94,6 +108,8 @@ Use `note --reason "<text>"` to log any judgement call that is not an override.
 - Edit, move, or delete anything in `raw_images/`, `stitched_images/`, `bgsub_images/`
   or `processed/` yourself. Only the CLI writes there.
 - Edit `processing.resolved.yaml`, `processing.agent.yaml`, or the log by hand.
+- Run `mercury-run approve`, or feed it input (pipes, `script`, pseudo-terminals) to
+  get past its terminal check.
 - Modify Mercury source during a run. If logic needs to change, stop and propose it as a
   separate Mercury change with tests; the run is redone on the new commit.
 - Produce final numbers with ad-hoc scripts. Exploration is fine (scratchpad), but final
@@ -102,11 +118,9 @@ Use `note --reason "<text>"` to log any judgement call that is not an override.
 
 ## Reading the QC
 
-- **calibrate**: `along_median_abs` / `across_median_abs` are seam mismatches in px at
-  the chosen rotation / overlap (gate `qc.seam_max_residual_px`, default 1 px). Along is
-  rotation error, across is overlap error. `source: refit` means the user's value failed
-  and was re-estimated. `unmeasurable` means the raster had too few correlated seams;
-  pick a brighter test raster.
+- **teststitch**: no numbers to read; it lists the test stitch images (rotation,
+  overlap and its source per objective, flat-field) and waits for the user's approval.
+  A failed test stitch (e.g. missing tiles) is reported in the escalation.
 - **corners**: `shift_first_px` is how far the starting guess was from where the
   finders put features. A pass needs the final shift <= `qc.corner_max_shift_px` and the
   ring check: each side's edge row must look like a unit cell and the ring outside must
@@ -119,7 +133,7 @@ Use `note --reason "<text>"` to log any judgement call that is not an override.
 
 End with:
 1. Stage table (`status` output).
-2. Decisions with sources: rotation (user/refit and value), overlap per objective, corners
+2. Decisions with sources: rotation and overlap per objective (user, approved when/by whom), corners
    per series/device (guess -> final, shift), reference images and the rule that chose them.
 3. Warnings and any open escalations, with the exact request.
 4. Outputs: paths, rows, images, sha256 (from the resolved file).

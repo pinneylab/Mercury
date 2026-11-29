@@ -57,7 +57,7 @@ Then in your conda environment, start the Jupyter server with the command `jupyt
 mercury-run template > processing.yaml
 ```
 
-Edit it for your experiment: `root` (the `scope_data/YYYYMMDD` folder), a starting `stitching.rotation`, one or more `test_rasters` per objective (rasters with visible features, e.g. button quant or brightfield), each device's `dims`, `pinlist` and starting `corners`, and the series to quantify. Keep `processing.yaml` with your notebook entry, under git.
+Edit it for your experiment: `root` (the `scope_data/YYYYMMDD` folder), the `stitching.rotation` to stitch with (required; used exactly as given), one or more `test_rasters` per objective (rasters with visible, non-repeating features, e.g. the device edge, brightfield or button quant), each device's `dims`, `pinlist` and starting `corners`, and the series to quantify. Keep `processing.yaml` with your notebook entry, under git.
 
 #### 2. Run the stages
 
@@ -67,13 +67,21 @@ mercury-run all --config processing.yaml         # run every stage in order
 mercury-run status --config processing.yaml     # what has run, what is next, open requests
 ```
 
-`all` stops at the first stage that does not pass. Stages can also be run one at a time:
+`all` stops at the first stage that does not pass. It always stops after `teststitch` the first time: open the test stitches in `<root>/qc/test_stitches/`, and if the tiles meet cleanly, approve them yourself in a terminal, then run `all` again:
+
+```bash
+mercury-run approve --config processing.yaml     # interactive: a person confirms the test stitches
+```
+
+If they don't line up, change `stitching.rotation` (or `overlap_by_nosepiece` / `acqui_origin`) and rerun `teststitch`. Changing any stitching setting, or the Mercury code, voids an approval.
+
+Stages can also be run one at a time:
 
 | Stage | What it does |
 |---|---|
 | `preflight` | Checks tiles, `imaging.csv`, pinlists, series identifiers, test rasters, and that each image group has exactly one background. Writes no images. |
-| `calibrate` | Measures seam mismatch on the test rasters. Refits rotation or per-objective overlap if they fail `qc.seam_max_residual_px`. |
-| `stitch` | Stitches every raster with the calibrated rotation and overlap. |
+| `teststitch` | Stitches the test rasters with your rotation and overlaps into `qc/test_stitches/`, then waits (exit 2) for `mercury-run approve`. Estimates nothing. |
+| `stitch` | Stitches every raster with the approved rotation and overlaps. Refuses if the settings changed since approval. |
 | `bgsub` | Background-subtracts with the matched backgrounds. |
 | `corners` | Refines each series' corners on its reference image and checks them (shift, lattice fit, ring check for a grid off by a whole row/column). |
 | `reference` | Finds features on the reference image and caches the ROIs. |
@@ -86,10 +94,10 @@ A stage skips itself if its inputs (config, upstream outputs and the Mercury cod
 Each command's last line is `RESULT {json}`. Exit codes:
 
 - **0**: pass or warn. Continue.
-- **2**: needs a person. The result (and `status`) gives a specific request, e.g. pick corners for a device with `pick-corners` and add them to `processing.yaml`. Then re-run the stage.
+- **2**: needs a person. The result (and `status`) gives a specific request, e.g. review and approve the test stitches, or pick corners for a device with `pick-corners` and add them to `processing.yaml`. Then re-run the stage.
 - **1**: error (missing prerequisite, bad input, refused overwrite, or a code error).
 
-Library output goes to `<root>/qc/logs/`. QC tables (seam residuals, per-stamp corner offsets) go to `<root>/qc/`.
+Library output goes to `<root>/qc/logs/`. Test stitches and QC tables (per-stamp corner offsets) go to `<root>/qc/`.
 
 #### Files written next to `processing.yaml`
 

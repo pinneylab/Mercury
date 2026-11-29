@@ -70,7 +70,7 @@ def _write_config(path: Path, root: Path, **extra) -> Path:
 def test_config_defaults_and_validation(tmp_path):
     p = _write_config(tmp_path / "processing.yaml", tmp_path)
     cfg = cfgmod.load_config(p)
-    assert cfg["qc"]["seam_max_residual_px"] == 1.0
+    assert cfg["qc"]["corner_max_shift_px"] == 3.0
     assert cfg["series"][0]["coerce_chamber_center"] is False
 
     bad = yaml.safe_load(p.read_text())
@@ -92,7 +92,7 @@ def test_agent_overrides_are_allowlisted_and_reasoned(tmp_path):
     # user file untouched
     assert yaml.safe_load(p.read_text())["series"][0]["reference"]["pick"] == "max"
 
-    for key in ("qc.seam_max_residual_px", "series.nadh.features", "series.nadh.coerce_chamber_center",
+    for key in ("qc.corner_max_shift_px", "series.nadh.features", "series.nadh.coerce_chamber_center",
                 "series.nadh.identifiers", "background.images"):
         with pytest.raises(cfgmod.ConfigError):
             cfgmod.add_override(p, key, 99, "trying")
@@ -185,7 +185,7 @@ def test_cli_preflight_status_and_refused_override(tmp_path, capsys):
 
     assert cli.main(["status", "--config", str(p)]) == 0
     status = json.loads(capsys.readouterr().out.strip().splitlines()[-1][7:])
-    assert status["stages"]["preflight"] == "pass" and status["next"] == "calibrate"
+    assert status["stages"]["preflight"] == "pass" and status["next"] == "teststitch"
 
     log = [json.loads(l) for l in (tmp_path / "processing.log.jsonl").read_text().splitlines()]
     assert {"stage_start", "stage_end"} <= {e["event"] for e in log}
@@ -200,13 +200,13 @@ def test_stage_requires_previous_stage(tmp_path):
         stages.stitch(run)
 
 
-# --------------------------------------------------------------------------- calibrate test stitches
+# --------------------------------------------------------------------------- teststitch / approve
 
 TILE, OV_PX, THETA = 256, 24, 0.9  # cut pitch at overlap 0.1 is 256 - 2*int(12.8) = 232 = TILE - OV_PX
+TEST_RASTER = "2026-01-01_00-00-03_d1_test_raster"
 
 
-def _add_textured_raster(root: Path, tmp: Path, name: str = "2026-01-01_00-00-03_d1_test_raster",
-                         dims=(3, 3)) -> str:
+def _add_textured_raster(root: Path, tmp: Path, name: str = TEST_RASTER, dims=(3, 3)) -> str:
     """Append a textured 3x3 raster (camera rotated by THETA, 10% overlap) to imaging.csv."""
     from test_stitching_seams import _make_raster
 
@@ -230,55 +230,158 @@ def _add_textured_raster(root: Path, tmp: Path, name: str = "2026-01-01_00-00-03
     return name
 
 
-def _calibrate(tmp_path, monkeypatch, rotation):
+def _textured_experiment(tmp_path, monkeypatch, rotation=THETA):
+    """Experiment with the textured test raster; returns the config path."""
     import mercury.stitching as stitching
 
     monkeypatch.setattr(stitching, "TILE_SIZE", TILE)
     root = tmp_path / "exp"
     root.mkdir()
     _make_experiment(root)
-    name = _add_textured_raster(root, tmp_path / "tiles")
-    run = Run(_write_config(tmp_path / "processing.yaml", root,
-                            stitching={"rotation": rotation, "test_rasters": [name]}))
+    _add_textured_raster(root, tmp_path / "tiles")
+    return _write_config(tmp_path / "processing.yaml", root,
+                         stitching={"rotation": rotation, "test_rasters": [TEST_RASTER]})
+
+
+def _teststitch(cfg_path):
+    run = Run(cfg_path)
     assert stages.preflight(run)["status"] in stages.OK
-    return run, stages.calibrate(run)
+    return run, stages.teststitch(run)
 
 
-def test_calibrate_writes_user_test_stitch(tmp_path, monkeypatch):
-    run, res = _calibrate(tmp_path, monkeypatch, THETA)
-    assert res["status"] == "pass", res
-    (s,) = res["summary"]["test_stitches"]  # final == user parameters: no second stitch
-    assert s["label"] == "user" and s["ok"] and s["rotation"] == THETA and s["overlap"] == 0.1
-    assert s["flat_field"] is False
+def _set_rotation(cfg_path, rotation):
+    cfg = yaml.safe_load(cfg_path.read_text())
+    cfg["stitching"]["rotation"] = rotation
+    cfg_path.write_text(yaml.safe_dump(cfg))
+
+
+def _fake_stitch_images(monkeypatch):
+    """Replace full-experiment stitching with a stub that writes stitched_images.csv."""
+    import mercury.stitching as stitching
+
+    def fake(self, **kw):
+        out = self.root_path / "stitched_images"
+        out.mkdir(exist_ok=True)
+        n = self.raster_data["image_path_parent"].nunique()
+        pd.DataFrame({"image_path": range(n)}).to_csv(out / "stitched_images.csv", index=False)
+        fake.kwargs = kw
+
+    monkeypatch.setattr(stitching.ImageStitcher, "stitch_images", fake)
+    return fake
+
+
+def test_rotation_is_required(tmp_path):
+    p = _write_config(tmp_path / "processing.yaml", tmp_path,
+                      stitching={"rotation": None, "test_rasters": ["img_1"]})
+    with pytest.raises(cfgmod.ConfigError, match="stitching.rotation is required"):
+        cfgmod.load_config(p)
+
+
+def test_teststitch_writes_images_and_waits_for_approval(tmp_path, monkeypatch):
+    run, res = _teststitch(_textured_experiment(tmp_path, monkeypatch))
+    assert res["status"] == "needs_human"
+    (s,) = res["summary"]["test_stitches"]
+    assert s["ok"] and s["rotation"] == THETA and s["overlap"] == 0.1
+    assert s["overlap_source"] == "imaging_csv" and s["flat_field"] is False
     path = Path(s["path"])
     assert path.parent == run.root / "qc" / "test_stitches" and path.exists()
     assert io.imread(path).shape == (3 * (TILE - OV_PX), 3 * (TILE - OV_PX))
-    assert run.resolved["stitching"]["test_stitches"] == res["summary"]["test_stitches"]
+    esc = [e for e in run.resolved["escalations"] if not e["resolved"]]
+    assert esc and esc[-1]["stage"] == "teststitch" and "mercury-run approve" in esc[-1]["request"]
+    assert run.resolved["stitching"]["rotation"] == {"value": THETA, "source": "user"}
+    with pytest.raises(stages.StageError, match="teststitch"):
+        stages.stitch(run)
 
 
-def test_calibrate_refit_adds_final_test_stitch(tmp_path, monkeypatch):
-    _, res = _calibrate(tmp_path, monkeypatch, 0.0)
-    assert res["status"] == "warn" and res["summary"]["rotation"]["source"] == "refit"
-    user, final = res["summary"]["test_stitches"]
-    assert user["label"] == "user" and user["rotation"] == 0.0
-    assert final["label"] == "final" and final["rotation"] == pytest.approx(THETA, abs=0.05)
-    assert Path(user["path"]).exists() and Path(final["path"]).exists()
-    assert user["path"] != final["path"]
+def test_approve_unlocks_stitch_with_user_settings(tmp_path, monkeypatch):
+    run, _ = _teststitch(_textured_experiment(tmp_path, monkeypatch))
+    approved = stages.approve_teststitch(run, approver="tester")
+    assert approved["by"] == "tester" and len(approved["images"]) == 1
+    assert run.stage("teststitch")["status"] == "pass"
+    assert not [e for e in run.resolved["escalations"] if not e["resolved"]]
+    assert stages.approve_teststitch(run) == approved  # idempotent
+
+    fake = _fake_stitch_images(monkeypatch)
+    res = stages.stitch(run)
+    assert res["status"] == "pass" and fake.kwargs["rotation"] == THETA
 
 
-def test_calibrate_without_rotation_stitches_final_only(tmp_path, monkeypatch):
-    _, res = _calibrate(tmp_path, monkeypatch, None)
-    assert res["summary"]["rotation"]["source"] == "estimate"
-    (s,) = res["summary"]["test_stitches"]
-    assert s["label"] == "final" and s["ok"]
+def test_settings_change_voids_approval(tmp_path, monkeypatch):
+    cfg_path = _textured_experiment(tmp_path, monkeypatch)
+    run, first = _teststitch(cfg_path)
+    stages.approve_teststitch(run)
+    run.save()
+
+    _set_rotation(cfg_path, 1.0)
+    run = Run(cfg_path)
+    with pytest.raises(stages.StageError, match="changed"):
+        stages.approve_teststitch(run)
+    _fake_stitch_images(monkeypatch)
+    with pytest.raises(stages.StageError, match="changed"):
+        stages.stitch(run)
+
+    res = stages.teststitch(run)
+    assert res["status"] == "needs_human"
+    new = res["summary"]["test_stitches"][0]["path"]
+    assert new != first["summary"]["test_stitches"][0]["path"] and Path(new).exists()
 
 
-def test_calibrate_status_ignores_test_stitch_failure(tmp_path, monkeypatch):
+def test_teststitch_is_cached_while_pending(tmp_path, monkeypatch):
     import mercury.stitching as stitching
 
+    run, _ = _teststitch(_textured_experiment(tmp_path, monkeypatch))
+    monkeypatch.setattr(stitching, "stitch_single_raster",
+                        lambda *a, **k: pytest.fail("cached teststitch must not restitch"))
+    res = stages.teststitch(run)
+    assert res["status"] == "needs_human" and res["summary"]["cached"]
+
+
+def test_failed_test_stitch_cannot_be_approved(tmp_path, monkeypatch):
+    import mercury.stitching as stitching
+
+    cfg_path = _textured_experiment(tmp_path, monkeypatch)
     monkeypatch.setattr(stitching, "stitch_single_raster",
                         lambda raster, params, out, method="cut": (False, out, "boom"))
-    _, res = _calibrate(tmp_path, monkeypatch, THETA)
-    assert res["status"] == "pass"
-    (s,) = res["summary"]["test_stitches"]
-    assert s["ok"] is False and s["error"] == "boom"
+    run, res = _teststitch(cfg_path)
+    assert res["status"] == "needs_human" and res["summary"]["test_stitches"][0]["error"] == "boom"
+    assert "failed" in run.resolved["escalations"][-1]["reason"]
+    with pytest.raises(stages.StageError, match="failed"):
+        stages.approve_teststitch(run)
+
+
+def test_cli_approve_needs_a_terminal_and_confirmation(tmp_path, monkeypatch, capsys):
+    cfg_path = _textured_experiment(tmp_path, monkeypatch)
+    assert cli.main(["preflight", "--config", str(cfg_path)]) == 0
+    assert cli.main(["teststitch", "--config", str(cfg_path), "--allow-dirty"]) == 2
+    capsys.readouterr()
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    assert cli.main(["approve", "--config", str(cfg_path)]) == 2
+    assert "interactive terminal" in capsys.readouterr().out
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "no")
+    assert cli.main(["approve", "--config", str(cfg_path)]) == 2
+    monkeypatch.setattr("builtins.input", lambda prompt="": "approve")
+    assert cli.main(["approve", "--config", str(cfg_path)]) == 0
+    capsys.readouterr()
+
+    assert cli.main(["status", "--config", str(cfg_path)]) == 0
+    status = json.loads(capsys.readouterr().out.strip().splitlines()[-1][7:])
+    assert status["stages"]["teststitch"] == "pass" and status["next"] == "stitch"
+
+
+def test_calibration_report_hash_is_recorded(tmp_path, monkeypatch):
+    cfg_path = _textured_experiment(tmp_path, monkeypatch)
+    cfg = yaml.safe_load(cfg_path.read_text())
+    cfg["stitching"]["calibration_report"] = "qc/calibration/x/report.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg))
+    run = Run(cfg_path)
+    res = stages.preflight(run)
+    assert res["status"] == "needs_human" and "calibration_report" in " ".join(res["summary"]["errors"])
+
+    rep = run.root / "qc" / "calibration" / "x" / "report.yaml"
+    rep.parent.mkdir(parents=True)
+    rep.write_text("suggestion: {}\n")
+    run, _ = _teststitch(cfg_path)
+    assert run.resolved["stitching"]["calibration_report"]["sha256"] == stages.file_sha256(rep)
