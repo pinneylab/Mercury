@@ -455,3 +455,99 @@ def test_missing_corners_ask_for_pick_corners_on_the_reference_image(tmp_path, m
     assert stages.corners(run)["status"] == "pass"
     assert not [e for e in run.resolved["escalations"] if not e["resolved"]]
     assert calls == ["nadh"]  # reference image reused, not re-picked
+
+
+# --------------------------------------------------------------------------- reference / map --series
+
+class _FakeProcessor:
+    """Counts feature finding; each find yields different ROIs so pickles differ."""
+    finds: list = []
+
+    def __init__(self, experiment, image_data, features):
+        self.image_data = image_data
+        self.reference_rois = {}
+
+    def set_corners(self, d, corners):
+        pass
+
+    def set_reference(self, image, save_summary_images=True, coerce_chamber_center=False):
+        _FakeProcessor.finds.append(Path(image).name)
+        self.reference_rois = {"d1": {"find": len(_FakeProcessor.finds)}}
+
+    def process(self, use_reference=True, save_summary_images=False, **kw):
+        return pd.DataFrame({"rois": [str(self.reference_rois)]})
+
+
+def _two_series_run(tmp_path, monkeypatch):
+    """Corners done for two referenced series (nadh, nadh2); Processor and experiment stubbed."""
+    import mercury.processing
+
+    run, p, _, _ = _corners_run(tmp_path, monkeypatch, CORNERS)
+    cfg = yaml.safe_load(p.read_text())
+    cfg["series"].append({**cfg["series"][0], "name": "nadh2", "output": "nadh2.csv"})
+    p.write_text(yaml.safe_dump(cfg))
+    run = Run(p)
+    run.set_stage("bgsub", "pass")
+    assert stages.corners(run)["status"] == "pass"
+    _FakeProcessor.finds = []
+    monkeypatch.setattr(mercury.processing, "Processor", _FakeProcessor)
+    monkeypatch.setattr(stages, "build_experiment", lambda run: None)
+    return run
+
+
+def _roi(run, name):
+    return run.series_record(name)["devices"]["d1"]["roi_cache"]
+
+
+def test_reference_series_subset_then_rest(tmp_path, monkeypatch):
+    run = _two_series_run(tmp_path, monkeypatch)
+    res = stages.reference(run, series=["nadh2"])
+    assert res["status"] == "warn" and res["summary"]["pending"] == ["nadh/d1"]
+    assert len(_FakeProcessor.finds) == 1 and "roi_cache" not in run.series_record("nadh")["devices"]["d1"]
+
+    res = stages.reference(run)
+    assert res["status"] == "pass" and len(_FakeProcessor.finds) == 2  # nadh2 reused
+    assert _roi(run, "nadh2")["reused"] and not _roi(run, "nadh")["reused"]
+
+    with pytest.raises(stages.StageError, match="unknown series"):
+        stages.reference(run, series=["nope"])
+
+
+def test_redo_refinds_one_series_and_map_follows(tmp_path, monkeypatch):
+    run = _two_series_run(tmp_path, monkeypatch)
+    stages.reference(run)
+    assert stages.map_(run)["status"] == "pass"
+    first = {n: run.series_record(n)["output"]["sha256"] for n in ("nadh", "nadh2")}
+    assert all(r.get("cached") for r in stages.map_(run)["summary"]["outputs"])
+
+    old = _roi(run, "nadh")["sha256"]
+    res = stages.reference(run, series=["nadh"], redo=True)
+    assert res["summary"]["references"][0]["replaced"] and len(_FakeProcessor.finds) == 3
+    new = _roi(run, "nadh")
+    assert new["sha256"] != old and Path(new["path"]).exists()  # same file, replaced
+    log = [json.loads(l) for l in run.log_path.read_text().splitlines()]
+    assert any(e["event"] == "reference" and e.get("replaced_sha256") == old for e in log)
+
+    rows = {r["series"]: r for r in stages.map_(run)["summary"]["outputs"]}
+    assert not rows["nadh"].get("cached") and rows["nadh2"].get("cached")
+    assert run.series_record("nadh")["output"]["sha256"] != first["nadh"]
+
+
+def test_map_series_subset_requires_current_features(tmp_path, monkeypatch):
+    run = _two_series_run(tmp_path, monkeypatch)
+    stages.reference(run, series=["nadh"])
+    with pytest.raises(stages.StageError, match="reference --series nadh2"):
+        stages.map_(run, series=["nadh2"])
+    res = stages.map_(run, series=["nadh"])
+    assert res["status"] == "warn" and res["summary"]["pending"] == ["nadh2"]
+    assert [r["series"] for r in res["summary"]["outputs"]] == ["nadh"]
+
+
+def test_cli_series_only_for_reference_and_map(tmp_path):
+    root = tmp_path / "exp"
+    root.mkdir()
+    _make_experiment(root)
+    p = _write_config(tmp_path / "processing.yaml", root)
+    for cmd in ("stitch", "all"):
+        with pytest.raises(SystemExit):
+            cli.main([cmd, "--config", str(p), "--series", "nadh"])

@@ -615,14 +615,41 @@ def _roi_cache_key(run: Run, image: Path, corners_value, s: dict, d: str) -> str
                              "code": code_id(run)})
 
 
-def reference(run: Run, redo: bool = False, **_) -> dict:
+def select_series(cfg: dict, names: Optional[List[str]]) -> List[dict]:
+    """Series to run, in config order: all of them, or those named (unknown names are an error)."""
+    if not names:
+        return list(cfg["series"])
+    known = [s["name"] for s in cfg["series"]]
+    unknown = [n for n in names if n not in known]
+    if unknown:
+        raise StageError(f"unknown series {unknown}; series in processing.yaml: {known}")
+    return [s for s in cfg["series"] if s["name"] in set(names)]
+
+
+def _roi_current(run: Run, s: dict, d: str) -> bool:
+    """A ROI pickle for this series/device exists and matches its current inputs."""
+    drec = run.series_record(s["name"]).get("devices", {}).get(d, {})
+    roi = drec.get("roi_cache") or {}
+    if not roi.get("path") or not Path(roi["path"]).exists() or not drec.get("image"):
+        return False
+    return roi.get("key") == _roi_cache_key(run, Path(drec["image"]["path"]), drec["corners"]["value"], s, d)
+
+
+def reference(run: Run, redo: bool = False, series: Optional[List[str]] = None, **_) -> dict:
+    """Find features on each series' reference image and pickle the ROIs (qc/roi_cache/).
+
+    series limits the run to those series; redo re-finds features even when the inputs
+    are unchanged, replacing the pickle (the old file's sha256 is logged). The stage
+    passes only when every series with a reference has current ROIs; otherwise it warns
+    and lists the pending ones.
+    """
     from mercury.processing import Processor
 
     require(run, "corners")
     cfg = run.cfg
     experiment = None
     rows = []
-    for s in cfg["series"]:
+    for s in select_series(cfg, series):
         if s["reference"] is None:
             continue
         srec = run.series_record(s["name"])
@@ -634,7 +661,8 @@ def reference(run: Run, redo: bool = False, **_) -> dict:
             key = _roi_cache_key(run, image, corner_value, s, d)
             cache = run.root / "qc" / "roi_cache" / f"{s['name']}_{d}_{key[:16]}.pkl"
             if cache.exists() and not redo:
-                drec["roi_cache"] = {"path": str(cache), "key": key, "reused": True}
+                drec["roi_cache"] = {**(drec.get("roi_cache") or {}), "path": str(cache), "key": key,
+                                     "sha256": file_sha256(cache), "reused": True}
                 rows.append({"item": f"{s['name']}/{d}", "cached": True})
                 continue
             if experiment is None:
@@ -647,35 +675,57 @@ def reference(run: Run, redo: bool = False, **_) -> dict:
                 proc.set_reference(image=image, save_summary_images=True,
                                    coerce_chamber_center=s["coerce_chamber_center"])
                 roi_set = proc.reference_rois[d]
+            replaced = file_sha256(cache) if cache.exists() else None
             cache.parent.mkdir(parents=True, exist_ok=True)
             with open(cache, "wb") as f:
                 pickle.dump(roi_set, f)
-            drec["roi_cache"] = {"path": str(cache), "key": key, "reused": False}
-            rows.append({"item": f"{s['name']}/{d}", "cached": False, "image": image.name})
-            run.log("reference", item=f"{s['name']}/{d}", cache=str(cache), image=str(image))
-    run.set_stage("reference", "pass")
-    return result("reference", "pass", references=rows)
+            drec["roi_cache"] = {"path": str(cache), "key": key, "sha256": file_sha256(cache),
+                                 "reused": False, "found_at": now()}
+            rows.append({"item": f"{s['name']}/{d}", "cached": False, "image": image.name,
+                         "replaced": replaced is not None})
+            run.log("reference", item=f"{s['name']}/{d}", cache=str(cache), image=str(image),
+                    sha256=drec["roi_cache"]["sha256"], replaced_sha256=replaced, redo=redo)
+
+    pending = [f"{s['name']}/{d}" for s in cfg["series"] if s["reference"] is not None
+               for d in cfgmod.series_devices(cfg, s) if not _roi_current(run, s, d)]
+    status = "warn" if pending else "pass"
+    run.set_stage("reference", status, pending=pending)
+    return result("reference", status, references=rows, pending=pending)
 
 
 # --------------------------------------------------------------------------- map
 
-def map_(run: Run, redo: bool = False, overwrite: bool = False, **_) -> dict:
+def map_(run: Run, redo: bool = False, overwrite: bool = False, series: Optional[List[str]] = None, **_) -> dict:
+    """Quantify every image of each series into <root>/<output_dir>/<output>.
+
+    series limits the run to those series. A series is recomputed when its inputs,
+    including the sha256 of its ROI pickles, changed since its output was written, so
+    re-found features always reach the output.
+    """
     from mercury.processing import Processor
 
     require(run, "corners")
     cfg = run.cfg
-    if any(s["reference"] is not None for s in cfg["series"]):
+    selected = select_series(cfg, series)
+    if any(s["reference"] is not None for s in selected):
         require(run, "reference")
+    for s in selected:
+        if s["reference"] is not None:
+            stale = [d for d in cfgmod.series_devices(cfg, s) if not _roi_current(run, s, d)]
+            if stale:
+                raise StageError(f"series {s['name']}: no current reference features for {stale}; "
+                                 f"run `reference --series {s['name']}` first.")
     experiment = build_experiment(run)
     outdir = run.root / cfg["output_dir"]
     rows = []
-    for s in cfg["series"]:
+    for s in selected:
         srec = run.series_record(s["name"])
         devs = cfgmod.series_devices(cfg, s)
         drecs = {d: srec["devices"][d] for d in devs}
         key = cfgmod.sha256_of({"series": {k: v for k, v in s.items()},
                                 "corners": {d: r["corners"]["value"] for d, r in drecs.items()},
-                                "roi": {d: (r.get("roi_cache") or {}).get("key") for d, r in drecs.items()},
+                                "roi": {d: [(r.get("roi_cache") or {}).get(k) for k in ("key", "sha256")]
+                                        for d, r in drecs.items()},
                                 "bgsub": run.stage("bgsub").get("finished"),
                                 "code": code_id(run)})
         out = outdir / s["output"]
@@ -708,8 +758,11 @@ def map_(run: Run, redo: bool = False, overwrite: bool = False, **_) -> dict:
         srec["output"] = info
         rows.append({"series": s["name"], **{k: info[k] for k in ("path", "n_rows", "n_images")}})
         run.log("map", series=s["name"], **info)
-    run.set_stage("map", "pass", outputs=[r.get("path") for r in rows])
-    return result("map", "pass", outputs=rows)
+    missing = [x["name"] for x in cfg["series"] if not (run.series_record(x["name"]).get("output") or {}).get("path")]
+    status = "warn" if missing else "pass"
+    run.set_stage("map", status, pending=missing,
+                  outputs=[run.series_record(x["name"])["output"]["path"] for x in cfg["series"] if x["name"] not in missing])
+    return result("map", status, outputs=rows, pending=missing)
 
 
 STAGES: Dict[str, Callable[..., dict]] = {

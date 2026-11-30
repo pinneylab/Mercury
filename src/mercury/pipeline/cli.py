@@ -5,6 +5,8 @@
 Commands
     preflight | teststitch | stitch | bgsub | corners | reference | map   run one stage
     all          run stages in order, stopping at the first that does not pass
+    --series N   (reference, map) run only series N; repeatable. `reference --series N --redo`
+                 re-finds N's features and replaces its ROI pickles; map then recomputes N.
     status       show stage states and open escalations
     approve      a person approves the teststitch images (interactive terminal only)
     override     record an agent override (allowlisted keys only, reason required)
@@ -33,6 +35,7 @@ from mercury.pipeline.stages import ORDER, STAGES, StageError, approve_teststitc
 EXIT = {"pass": 0, "warn": 0, "needs_human": 2, "fail": 1}
 
 TEMPLATE = Path(__file__).with_name("processing_template.yaml")
+SERIES_STAGES = ("reference", "map")
 
 
 def _emit(payload: dict) -> None:
@@ -52,9 +55,9 @@ def run_stage(run: Run, name: str, args) -> dict:
         run.log("stage_refused", stage=name, reason=msg)
         return {"stage": name, "status": "fail", "summary": {"error": msg}}
     run.log("stage_start", stage=name, redo=args.redo, overwrite=args.overwrite,
-            allow_dirty=args.allow_dirty, mercury=run.provenance)
+            allow_dirty=args.allow_dirty, series=args.series, mercury=run.provenance)
     try:
-        res = STAGES[name](run, redo=args.redo, overwrite=args.overwrite)
+        res = STAGES[name](run, redo=args.redo, overwrite=args.overwrite, series=args.series)
     except StageError as e:
         res = {"stage": name, "status": "fail", "summary": {"error": str(e)}}
     except Exception as e:  # unexpected: record and surface
@@ -131,6 +134,9 @@ def main(argv=None) -> int:
                    help="allow replacing outputs not produced by this run record (ask the user first)")
     p.add_argument("--allow-dirty", action="store_true",
                    help="run with uncommitted Mercury changes (recorded; for testing only)")
+    p.add_argument("--series", action="append", metavar="NAME",
+                   help="reference/map only: run just this series (repeatable). With --redo, "
+                        "reference re-finds features and replaces that series' ROI pickles")
     p.add_argument("--key", help="override: dotted key, e.g. series.nadh.reference.pick")
     p.add_argument("--value", help="override: YAML value, e.g. max or '[[1, 2], [3, 4]]'")
     p.add_argument("--reason", help="override/note: why")
@@ -141,6 +147,8 @@ def main(argv=None) -> int:
         return 0
     if args.config is None:
         p.error("--config is required")
+    if args.series and args.command not in SERIES_STAGES:
+        p.error(f"--series applies only to: {', '.join(SERIES_STAGES)}")
 
     try:
         run = Run(args.config)

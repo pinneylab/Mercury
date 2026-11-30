@@ -89,6 +89,15 @@ Stages can also be run one at a time:
 
 A stage skips itself if its inputs (config, upstream outputs and the Mercury code version) are unchanged. Use `--redo` to recompute anyway.
 
+`reference` and `map` take `--series NAME` (repeatable) to run only some series. To re-find one series' features and replace its saved ROIs, then re-quantify it:
+
+```bash
+mercury-run reference --config processing.yaml --series cycling_batch_2 --redo
+mercury-run map --config processing.yaml --series cycling_batch_2
+```
+
+`map` recomputes any series whose features were re-found, even without `--redo`. While some series are still missing features or outputs, `reference` / `map` report `warn` and list them as `pending`.
+
 #### 3. Read the result
 
 Each command's last line is `RESULT {json}`. Exit codes:

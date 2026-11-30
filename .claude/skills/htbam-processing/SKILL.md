@@ -71,6 +71,12 @@ those logs only when diagnosing a failure.
 Stages skip themselves when their inputs (including the Mercury code version) are
 unchanged; use `--redo` only to recompute deliberately.
 
+`reference` and `map` accept `--series NAME` (repeatable) to work on some series only.
+`reference --series NAME --redo` re-finds features and replaces that series' ROI pickles;
+do it only when the user asks, and say so in the report. `map` then recomputes that
+series by itself. A `warn` with `pending` series after a `--series` run means the other
+series still need the stage; list them in the report rather than treating it as done.
+
 ## What you may change (tier 1): only via `override`
 
 ```bash
