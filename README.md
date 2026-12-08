@@ -83,7 +83,7 @@ Stages can also be run one at a time:
 | `teststitch` | Stitches the test rasters with your rotation and overlaps into `qc/test_stitches/`, then waits (exit 2) for `mercury-run approve`. Estimates nothing. |
 | `stitch` | Stitches every raster with the approved rotation and overlaps. Refuses if the settings changed since approval. |
 | `bgsub` | Background-subtracts with the matched backgrounds. |
-| `corners` | Records each series' corners from `processing.yaml` (`series.<name>.corners.<device>`, else `devices.<device>.corners`) and its reference image. Estimates and checks nothing. If a series/device has no corners it stops (exit 2) with the `pick-corners` command for that reference image. |
+| `corners` | Records each series' corners from `processing.yaml` (`series.<name>.corners.<device>`, else `devices.<device>.corners`) and its reference image. Estimates and checks nothing. If a series/device has no corners it stops (exit 2) with the `pick-corners` command for that reference image. Pick all missing corners in one session with `pick-corners --config processing.yaml` (Prev/Next through every series/device; `--all` to re-check existing ones). Picks save after every click to `processing.corners.yaml`, with one `corners: {d1: [[x, y], ...]}` line per series to paste over that series' `corners: {}`. |
 | `reference` | Finds features on the reference image and caches the ROIs. |
 | `map` | Quantifies every image in each series and writes `<root>/processed/<output>`. |
 

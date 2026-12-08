@@ -594,7 +594,8 @@ def corners(run: Run, redo: bool = False, **_) -> dict:
                 missing.append(item)
                 run.escalate("corners", item, "No corners for this series/device.",
                              f"Run `pick-corners {image}` and set series.{s['name']}.corners.{d} "
-                             f"(or devices.{d}.corners for every series) in processing.yaml, then rerun corners.")
+                             f"(or devices.{d}.corners for every series) in processing.yaml, then rerun corners. "
+                             f"`pick-corners --config {run.config_path}` queues every missing series/device at once.")
             else:
                 run.close_escalations("corners", item)
             rows.append({"item": item, "corners": value, "source": source, "image": Path(image).name})
