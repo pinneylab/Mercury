@@ -67,6 +67,18 @@ def test_queue_from_config_needs_the_corners_stage_record(tmp_path):
         cq.queue_from_config(p)
 
 
+def test_missing_record_names_the_stages_still_to_run(tmp_path):
+    p = _config(tmp_path)
+    rpath = cfgmod.resolved_path(p)
+    rpath.write_text(yaml.safe_dump({"stages": {"stitch": {"status": "pass"}}}))
+    with pytest.raises(cq.CornerQueueError, match="mercury-run bgsub.*then `mercury-run corners"):
+        cq.queue_from_config(p)
+    rpath.write_text(yaml.safe_dump({"stages": {"bgsub": {"status": "pass"}, "corners": {"status": "needs_human"}}}))
+    with pytest.raises(cq.CornerQueueError) as e:
+        cq.queue_from_config(p)
+    assert "mercury-run corners" in str(e.value) and "bgsub --config" not in str(e.value)
+
+
 def test_output_pastes_into_config_and_validates(tmp_path):
     p = _config(tmp_path)
     _record(p, [("s_both", "d1"), ("s_both", "d2"), ("s_d1", "d1")])

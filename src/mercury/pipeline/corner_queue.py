@@ -101,10 +101,17 @@ def queue_from_config(config_path, include_all: bool = False) -> List[dict]:
                 continue
             items.append(_item(s["name"], d, image, existing))
     if unrecorded:
+        # Reference images are bgsub images chosen by the corners stage, which needs bgsub.
+        stage_status = {k: (v or {}).get("status") for k, v in (resolved.get("stages") or {}).items()}
+        todo = [st for st in ("bgsub", "corners") if stage_status.get(st) not in ("pass", "warn", "needs_human")]
+        if stage_status.get("bgsub") in ("pass", "warn") and "corners" not in todo:
+            todo = ["corners"]  # corners ran, but before these series/devices were added
+        steps = " then ".join(f"`mercury-run {st} --config {config_path}`" for st in todo or ["corners"])
         raise CornerQueueError(
-            "No reference image recorded for " + ", ".join(unrecorded) + ". Run "
-            f"`mercury-run corners --config {config_path}` first (it records the image to pick "
-            "on, then stops for the missing corners).")
+            "No reference image recorded yet for " + ", ".join(unrecorded) + ". pick-corners "
+            "shows the reference image the corners stage chose from the background-subtracted "
+            f"images, so run {steps} first (corners records the images, then stops for the "
+            "missing corners).")
     return items
 
 
