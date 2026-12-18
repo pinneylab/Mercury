@@ -73,7 +73,7 @@ mercury-run status --config processing.yaml     # what has run, what is next, op
 mercury-run approve --config processing.yaml     # interactive: a person confirms the test stitches
 ```
 
-If they don't line up, change `stitching.rotation` (or `overlap_by_nosepiece` / `acqui_origin`) and rerun `teststitch`. Changing any stitching setting, or the Mercury code, voids an approval.
+If they don't line up, change `stitching.rotation` (or `overlap_by_nosepiece` / `acqui_origin`) and rerun `teststitch`. Changing any stitching setting, or the Mercury code, voids an approval. To find the value to change them to, use `stitchsweep` (below).
 
 Stages can also be run one at a time:
 
@@ -88,6 +88,32 @@ Stages can also be run one at a time:
 | `map` | Quantifies every image in each series and writes `<root>/processed/<output>`. |
 
 A stage skips itself if its inputs (config, upstream outputs and the Mercury code version) are unchanged. Use `--redo` to recompute anyway.
+
+#### Finding rotation and overlap (`stitchsweep`)
+
+`stitchsweep` stitches a grid of rotations and overlaps so you can see which one is right. It is not a stage: it records nothing, decides nothing, and cannot stand in for `approve`. Use it when the test stitches look jagged and you need a value to put in `processing.yaml`.
+
+```bash
+mercury-run stitchsweep --config processing.yaml \
+    --rotations=0.8:1.0:0.05 --overlaps 0.085,0.09,0.095 --score
+```
+
+Each axis takes `a,b,c` or `start:stop:step` (stop included). A negative rotation needs the `=` form — `--rotations=-6.4:-6.2:0.1` — because argparse reads a bare `-6.4` as a flag. An axis you leave out is held at what the config already says, so `--rotations=...` alone sweeps rotation at your current overlap. By default it sweeps every raster in `stitching.test_rasters`; `--raster SPEC` (repeatable) picks others.
+
+Every combination is stitched to `<root>/qc/sweeps/<timestamp>/<raster>__rot<r>_ov<o>.tif`, with an `index.csv` beside them. **Open the images and pick the one whose tiles meet cleanly** — that is what the sweep is for. Sweeps use the same stitching path as the `stitch` stage (same flat-field selection, same `method`), so a sweep image is what you would get from a full run.
+
+`--score` adds seam residuals to the table, which rank the images before you open them. Each raster's seams are registered once and the whole grid is scored against them, so it costs little. Read the two columns separately:
+
+| Column | Driven by | Read it as |
+|---|---|---|
+| `along_median_abs` | **rotation** | How far tiles slide along the seam. Minimised at the right rotation. |
+| `across_median_abs` | **overlap** | Gap (positive) or double-print (negative) across the seam. Minimised at the right overlap. |
+
+Because the drivers are independent, a grid that is wrong on one axis still finds the other — but a single combined number would let a bad overlap bury a sharp rotation minimum, so there isn't one. The residuals come from the same experimental seam code as `mercury.calibration` and can be fooled by repeating chamber features: use them to order candidates, and decide on the images.
+
+A grid larger than 48 stitches is refused (`--max-stitches` raises the cap); each stitch writes a full-size TIF.
+
+For a first guess without a grid, `python -m mercury.calibration --config processing.yaml` tries to fit rotation and overlap from the seams directly. It is experimental and reports `inconsistent` rather than guessing when the seams disagree, which is common on rasters of repeating features — then sweep.
 
 `reference` and `map` take `--series NAME` (repeatable) to run only some series. To re-find one series' features and replace its saved ROIs, then re-quantify it:
 
@@ -106,7 +132,7 @@ Each command's last line is `RESULT {json}`. Exit codes:
 - **2**: needs a person. The result (and `status`) gives a specific request, e.g. review and approve the test stitches, or pick corners for a device with `pick-corners` and add them to `processing.yaml`. Then re-run the stage.
 - **1**: error (missing prerequisite, bad input, refused overwrite, or a code error).
 
-Library output goes to `<root>/qc/logs/`. Test stitches and the ROI cache go to `<root>/qc/`.
+Library output goes to `<root>/qc/logs/`. Test stitches, sweeps and the ROI cache go to `<root>/qc/`.
 
 #### Files written next to `processing.yaml`
 

@@ -29,6 +29,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+from tqdm import tqdm
 
 from mercury.pipeline import config as cfgmod
 from mercury.pipeline.record import Run, file_sha256, now, plain
@@ -46,25 +47,90 @@ def result(stage: str, status: str, **summary) -> dict:
 
 
 # --------------------------------------------------------------------------- helpers
+# Progress bars. The library already draws tqdm bars for the slow loops (stitching,
+# background subtraction, feature finding, quantification), but captured() sends every
+# file descriptor to the log, so they were drawn into the log file: carriage-return
+# animations that are useless after the fact and bury the messages worth keeping. The
+# bars are therefore routed to the real terminal and labelled with the stage (and series)
+# they belong to, while everything else a stage prints still goes to the log.
+
+PROGRESS: Optional[bool] = None   # None = bars when stderr is a terminal; False = never
+_LABEL = [""]                     # prefix for the bars currently being drawn
+
 
 @contextlib.contextmanager
-def captured(run: Run, stage: str):
-    """Send library stdout/stderr (incl. worker processes) to <root>/qc/logs/<stage>_<time>.log."""
+def progress_label(text: str):
+    """Label the bars drawn inside this block, e.g. the series being quantified."""
+    _LABEL.append(text)
+    try:
+        yield
+    finally:
+        _LABEL.pop()
+
+
+@contextlib.contextmanager
+def progress_to(stream, enabled: bool):
+    """Draw the library's tqdm bars on `stream`, labelled; or suppress them entirely.
+
+    tqdm resolves its output file at construction, so the stage's redirected sys.stderr
+    would otherwise capture it. Patching the default is what lets an unmodified library
+    call site draw on the terminal. When bars are off (not a terminal, or --no-progress)
+    they are disabled rather than redirected, which keeps the log clean too.
+    """
+    try:
+        from tqdm.std import tqdm as _tqdm   # tqdm.auto is this class outside notebooks
+    except ImportError:
+        yield
+        return
+    original = _tqdm.__init__
+
+    def patched(self, *args, **kwargs):
+        if not enabled:
+            kwargs["disable"] = True
+        elif len(args) < 5:                  # 5th positional argument is `file`
+            # Only the stream is forced. Notably not dynamic_ncols: it makes tqdm re-read
+            # the terminal width, and a terminal reporting 0 columns (under `script`, some
+            # CI) then truncates every bar to nothing. tqdm's own default copes with that.
+            kwargs.setdefault("file", stream)
+            if _LABEL[-1] and len(args) < 2:  # 2nd positional is `desc`
+                desc = kwargs.get("desc")
+                kwargs["desc"] = f"{_LABEL[-1]}: {desc}" if desc else _LABEL[-1]
+        original(self, *args, **kwargs)
+
+    _tqdm.__init__ = patched
+    try:
+        yield
+    finally:
+        _tqdm.__init__ = original
+
+
+@contextlib.contextmanager
+def captured(run: Run, stage: str, label: Optional[str] = None):
+    """Send library stdout/stderr (incl. worker processes) to <root>/qc/logs/<stage>_<time>.log.
+
+    Progress bars are the exception: they go to the terminal (see progress_to), under
+    `label` (default: the stage name).
+    """
     logdir = run.root / "qc" / "logs"
     logdir.mkdir(parents=True, exist_ok=True)
     path = logdir / f"{stage}_{now().replace(':', '-')}.log"
     sys.stdout.flush()
     sys.stderr.flush()
     saved = os.dup(1), os.dup(2)
+    terminal = os.fdopen(os.dup(2), "w")  # dup'd before the redirect: still the real stderr
+    enabled = PROGRESS if PROGRESS is not None else terminal.isatty()
     with open(path, "a") as f:
         os.dup2(f.fileno(), 1)
         os.dup2(f.fileno(), 2)
         try:
-            with contextlib.redirect_stdout(f), contextlib.redirect_stderr(f):
+            with contextlib.redirect_stdout(f), contextlib.redirect_stderr(f), \
+                    progress_to(terminal, enabled), progress_label(label or stage):
                 yield path
         finally:
             sys.stdout.flush()
             sys.stderr.flush()
+            terminal.flush()
+            terminal.close()
             os.dup2(saved[0], 1)
             os.dup2(saved[1], 2)
             os.close(saved[0])
@@ -595,8 +661,9 @@ def stitchsweep(run: Run, rotations: Optional[List[float]] = None, overlaps: Opt
                     )
                 except Exception as e:  # scoring is a convenience; the images are the point
                     print(f"seam measurement failed for {p['spec']}: {type(e).__name__}: {e}")
-            for rot in rots:
-                for ov in p["overlaps"]:
+            combos = [(rot, ov) for rot in rots for ov in p["overlaps"]]
+            for rot, ov in tqdm(combos, desc=Path(p["parent"]).name[:40], unit="stitch"):
+                with progress_label(f"stitchsweep rot{rot:g} ov{ov:g}"):
                     rec = stitch_candidate(run, stitcher, p["spec"], p["parent"], rot, ov, outdir,
                                            nosepiece=p["nosepiece"])
                     if seams is not None and len(seams):
@@ -842,7 +909,7 @@ def reference(run: Run, redo: bool = False, series: Optional[List[str]] = None, 
                 experiment = build_experiment(run)
             if images is None:
                 images = series_images(run, s)
-            with captured(run, "reference"):
+            with captured(run, "reference", label=f"reference {s['name']}/{d}"):
                 proc = Processor(experiment, image_data=images[images["dname"] == d].copy(), features=s["features"])
                 proc.set_corners(d, [tuple(int(v) for v in c) for c in corner_value])
                 proc.set_reference(image=image, save_summary_images=True,
@@ -911,7 +978,7 @@ def map_(run: Run, redo: bool = False, overwrite: bool = False, series: Optional
             raise StageError(f"{out} exists and was not produced by this run record; use --overwrite (ask the user).")
 
         images = series_images(run, s)
-        with captured(run, f"map_{s['name']}") as logfile:
+        with captured(run, f"map_{s['name']}", label=f"map {s['name']}") as logfile:
             proc = Processor(experiment, image_data=images.copy(), features=s["features"])
             for d, r in drecs.items():
                 proc.set_corners(d, [tuple(int(v) for v in c) for c in r["corners"]["value"]])

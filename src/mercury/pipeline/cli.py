@@ -37,6 +37,7 @@ import yaml
 
 from mercury.pipeline import config as cfgmod
 from mercury.pipeline.record import Run, plain
+from mercury.pipeline import stages as stagemod
 from mercury.pipeline.stages import (ORDER, STAGES, SWEEP_MAX_STITCHES, StageError, approve_teststitch,
                                      pending_teststitch, stitchsweep, sweep_axis)
 
@@ -141,6 +142,8 @@ def main(argv=None) -> int:
     p.add_argument("--redo", action="store_true", help="re-run even if inputs are unchanged")
     p.add_argument("--overwrite", action="store_true",
                    help="allow replacing outputs not produced by this run record (ask the user first)")
+    p.add_argument("--no-progress", action="store_true",
+                   help="never draw progress bars (they are drawn when stderr is a terminal)")
     p.add_argument("--allow-dirty", action="store_true",
                    help="run with uncommitted Mercury changes (recorded; for testing only)")
     p.add_argument("--series", action="append", metavar="NAME",
@@ -162,6 +165,8 @@ def main(argv=None) -> int:
     p.add_argument("--value", help="override: YAML value, e.g. max or '[[1, 2], [3, 4]]'")
     p.add_argument("--reason", help="override/note: why")
     args = p.parse_args(argv)
+    if args.no_progress:
+        stagemod.PROGRESS = False
 
     if args.command == "template":
         print(TEMPLATE.read_text())

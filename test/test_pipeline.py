@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+from io import StringIO
 from pathlib import Path
 
 import numpy as np
@@ -328,6 +330,125 @@ def test_settings_change_voids_approval(tmp_path, monkeypatch):
     assert res["status"] == "needs_human"
     new = res["summary"]["test_stitches"][0]["path"]
     assert new != first["summary"]["test_stitches"][0]["path"] and Path(new).exists()
+
+
+# --------------------------------------------------------------------------- progress bars
+
+class _FakeTerminal(StringIO):
+    """Stands in for the real stderr: says whether it is a terminal, keeps what was drawn."""
+
+    def __init__(self, isatty=True):
+        super().__init__()
+        self._isatty = isatty
+        self.text = ""
+
+    def isatty(self):
+        return self._isatty
+
+    def close(self):           # captured() closes it; keep the buffer readable
+        self.text = self.getvalue()
+
+
+def _captured_tqdm(tmp_path, monkeypatch, isatty=True, progress=None, label=None):
+    """Run a tqdm loop inside captured() and return (what the terminal got, the log text)."""
+    from tqdm import tqdm
+
+    run = Run(_write_config(tmp_path / "processing.yaml", tmp_path / "exp"))
+    term = _FakeTerminal(isatty)
+    monkeypatch.setattr(stages, "PROGRESS", progress)
+
+    def fake_fdopen(fd, *a, **k):   # hand captured() the fake instead of the dup'd stderr
+        os.close(fd)
+        return term
+
+    monkeypatch.setattr(os, "fdopen", fake_fdopen)
+    with stages.captured(run, "demo", label=label) as logpath:
+        for _ in tqdm([1, 2, 3], desc="Finding buttons"):
+            print("library noise")
+    return term.text, Path(logpath).read_text()
+
+
+def test_progress_bars_go_to_the_terminal_not_the_log(tmp_path, monkeypatch):
+    shown, log = _captured_tqdm(tmp_path, monkeypatch)
+    assert "Finding buttons" in shown and "3/3" in shown
+    assert "library noise" in log          # ordinary output still goes to the log
+    assert "Finding buttons" not in log    # the bar does not
+
+
+def test_progress_bars_carry_the_stage_label(tmp_path, monkeypatch):
+    shown, _ = _captured_tqdm(tmp_path, monkeypatch, label="map cycling_batch_2")
+    assert "map cycling_batch_2: Finding buttons" in shown
+
+    nested, _ = _captured_tqdm(tmp_path, monkeypatch)      # default label is the stage
+    assert "demo: Finding buttons" in nested
+
+
+def test_progress_is_off_when_stderr_is_not_a_terminal(tmp_path, monkeypatch):
+    shown, log = _captured_tqdm(tmp_path, monkeypatch, isatty=False)
+    assert "Finding buttons" not in shown
+    assert "Finding buttons" not in log    # disabled, not redirected: the log stays clean
+    assert "library noise" in log
+
+
+def test_no_progress_forces_bars_off_even_on_a_terminal(tmp_path, monkeypatch):
+    shown, log = _captured_tqdm(tmp_path, monkeypatch, progress=False)
+    assert "Finding buttons" not in shown and "Finding buttons" not in log
+
+
+def test_no_progress_flag_sets_the_switch(tmp_path, monkeypatch):
+    monkeypatch.setattr(stages, "PROGRESS", None)
+    cfg = _write_config(tmp_path / "processing.yaml", tmp_path / "exp")
+    assert cli.main(["status", "--config", str(cfg), "--no-progress"]) == 0
+    assert stages.PROGRESS is False
+
+
+def test_progress_survives_a_terminal_that_reports_no_width():
+    """A real pty reports 0 columns until it is sized, as under `script` and some CI.
+
+    tqdm truncates a bar to the terminal width, so a 0-width terminal plus dynamic_ncols
+    draws nothing at all. Done on a pty rather than a fake stream: a StringIO never goes
+    down tqdm's terminal-width path, so it cannot show this.
+    """
+    from tqdm import tqdm
+
+    master, slave = os.openpty()
+    assert os.get_terminal_size(slave).columns == 0
+    os.set_blocking(master, False)
+    stream = os.fdopen(slave, "w")
+    try:
+        with stages.progress_to(stream, enabled=True):
+            for _ in tqdm(range(3), desc="Finding buttons"):
+                pass
+        stream.flush()
+        drawn = os.read(master, 1 << 16).decode(errors="replace")
+    finally:
+        stream.close()
+        os.close(master)
+    assert "Finding buttons" in drawn and "3/3" in drawn
+
+
+def test_progress_covers_the_tqdm_auto_class_too(tmp_path, monkeypatch):
+    """chip.py and processing/ import `tqdm.auto`, which is a subclass, not tqdm.std.tqdm.
+
+    Feature finding and quantification draw through it, so routing only tqdm.std would
+    leave two of the four slow stages with no bar.
+    """
+    import tqdm.auto, tqdm.std
+
+    assert tqdm.auto.tqdm is not tqdm.std.tqdm and issubclass(tqdm.auto.tqdm, tqdm.std.tqdm)
+    term = _FakeTerminal()
+    with stages.progress_to(term, enabled=True), stages.progress_label("map nadh"):
+        for _ in tqdm.auto.tqdm(range(3), desc="Processing images", leave=False):
+            pass
+    assert "map nadh: Processing images" in term.getvalue()
+
+
+def test_progress_patch_is_undone_after_the_block(tmp_path, monkeypatch):
+    from tqdm.std import tqdm as _tqdm
+
+    before = _tqdm.__init__
+    _captured_tqdm(tmp_path, monkeypatch)
+    assert _tqdm.__init__ is before
 
 
 # --------------------------------------------------------------------------- stitchsweep
