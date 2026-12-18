@@ -9,6 +9,13 @@ Commands
                  re-finds N's features and replaces its ROI pickles; map then recomputes N.
     status       show stage states and open escalations
     approve      a person approves the teststitch images (interactive terminal only)
+    stitchsweep  stitch a grid of rotations/overlaps for a person to look at. Records
+                 nothing and cannot stand in for approve. --rotations/--overlaps take
+                 'a,b,c' or 'start:stop:step'; --raster repeats; --score ranks by seam
+                 residual. A negative rotation needs '=' (argparse reads a bare -7 as
+                 a flag). Example:
+                   mercury-run stitchsweep --config processing.yaml
+                       --rotations=-7:-5.6:0.2 --overlaps 0.09,0.1,0.11 --score
     override     record an agent override (allowlisted keys only, reason required)
     note         append a free-text note to the log
     template     print a starter processing.yaml
@@ -30,7 +37,8 @@ import yaml
 
 from mercury.pipeline import config as cfgmod
 from mercury.pipeline.record import Run, plain
-from mercury.pipeline.stages import ORDER, STAGES, StageError, approve_teststitch, pending_teststitch
+from mercury.pipeline.stages import (ORDER, STAGES, SWEEP_MAX_STITCHES, StageError, approve_teststitch,
+                                     pending_teststitch, stitchsweep, sweep_axis)
 
 EXIT = {"pass": 0, "warn": 0, "needs_human": 2, "fail": 1}
 
@@ -127,7 +135,8 @@ def cmd_approve(run: Run) -> int:
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="mercury-run", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=ORDER + ["all", "status", "approve", "override", "note", "template"])
+    p.add_argument("command", choices=ORDER + ["all", "status", "approve", "stitchsweep", "override",
+                                               "note", "template"])
     p.add_argument("--config", type=Path, help="processing.yaml")
     p.add_argument("--redo", action="store_true", help="re-run even if inputs are unchanged")
     p.add_argument("--overwrite", action="store_true",
@@ -137,6 +146,18 @@ def main(argv=None) -> int:
     p.add_argument("--series", action="append", metavar="NAME",
                    help="reference/map only: run just this series (repeatable). With --redo, "
                         "reference re-finds features and replaces that series' ROI pickles")
+    p.add_argument("--rotations", metavar="SPEC",
+                   help="stitchsweep: rotations in deg, 'a,b,c' or 'start:stop:step' "
+                        "(default: stitching.rotation). A negative rotation needs the "
+                        "'=' form: --rotations=-7:-5.6:0.2")
+    p.add_argument("--overlaps", metavar="SPEC",
+                   help="stitchsweep: overlap fractions, same forms (default: each raster's own)")
+    p.add_argument("--raster", action="append", metavar="SPEC",
+                   help="stitchsweep: raster to sweep, repeatable (default: stitching.test_rasters)")
+    p.add_argument("--score", action="store_true",
+                   help="stitchsweep: also score each combination by seam residual (experimental)")
+    p.add_argument("--max-stitches", type=int, default=SWEEP_MAX_STITCHES,
+                   help=f"stitchsweep: refuse a grid larger than this (default {SWEEP_MAX_STITCHES})")
     p.add_argument("--key", help="override: dotted key, e.g. series.nadh.reference.pick")
     p.add_argument("--value", help="override: YAML value, e.g. max or '[[1, 2], [3, 4]]'")
     p.add_argument("--reason", help="override/note: why")
@@ -149,6 +170,10 @@ def main(argv=None) -> int:
         p.error("--config is required")
     if args.series and args.command not in SERIES_STAGES:
         p.error(f"--series applies only to: {', '.join(SERIES_STAGES)}")
+    sweep_only = [f for f, v in (("--rotations", args.rotations), ("--overlaps", args.overlaps),
+                                 ("--raster", args.raster), ("--score", args.score)) if v]
+    if sweep_only and args.command != "stitchsweep":
+        p.error(f"{', '.join(sweep_only)} applies only to: stitchsweep")
 
     try:
         run = Run(args.config)
@@ -177,6 +202,20 @@ def main(argv=None) -> int:
 
     if args.command == "approve":
         return cmd_approve(run)
+
+    if args.command == "stitchsweep":
+        try:
+            res = stitchsweep(run, rotations=sweep_axis(args.rotations, "rotations"),
+                              overlaps=sweep_axis(args.overlaps, "overlaps"),
+                              raster_specs=args.raster, score=args.score,
+                              max_stitches=args.max_stitches)
+        except StageError as e:
+            print(str(e))
+            _emit({"command": "stitchsweep", "status": "needs_human", "error": str(e)})
+            return 2
+        # No run.save(): a sweep decides nothing, so it leaves the resolved lockfile alone.
+        _emit({"command": "stitchsweep", "status": res["status"], **res["summary"]})
+        return EXIT[res["status"]]
 
     if args.command == "note":
         run.log("note", text=args.reason or "")

@@ -380,14 +380,49 @@ def calibration_report_path(run: Run) -> Optional[Path]:
     return p if p.is_absolute() else run.root / p
 
 
+def prepared_stitcher(run: Run):
+    """ImageStitcher for this run, with the config's flat-field selection applied.
+
+    teststitch, stitch and stitchsweep all go through this, so a test or sweep image is
+    stitched exactly as the stitch stage would stitch it.
+    """
+    from mercury.stitching import ImageStitcher
+
+    stitcher = ImageStitcher(run.root)
+    rd = stitcher.raster_data
+    rd.loc[ff_mask(rd["image_path_parent"].map(str), run.cfg["stitching"]["ff_correction"]),
+           "apply_ff_correction"] = True
+    return stitcher
+
+
+def raster_overlap(rasters: pd.DataFrame, parent: str, ov_user: Dict[str, float]) -> Tuple[str, float, str]:
+    """(nosepiece, overlap, source) for one raster: the user's overlap, else imaging.csv's."""
+    row = rasters.loc[rasters["image_path_parent"] == parent].iloc[0]
+    nose = nose_str(pd.Series([row["nosepiece"]])).iloc[0]
+    if nose in ov_user:
+        return nose, float(ov_user[nose]), "user"
+    return nose, float(row["raster_overlap"]), "imaging_csv"
+
+
+def stitch_candidate(run: Run, stitcher, spec: str, parent: str, rotation: float,
+                     overlap: float, outdir: Path, **extra) -> dict:
+    """Stitch one raster at one (rotation, overlap) into outdir; record what happened."""
+    out = Path(outdir) / f"{Path(parent).name}__rot{rotation:g}_ov{overlap:g}.tif"
+    ok, path, err = stitcher.stitch_raster(run.root / parent, rotation, out, overlap=overlap,
+                                           acqui_origin=tuple(run.cfg["acqui_origin"]),
+                                           method=run.cfg["stitching"]["method"])
+    rd = stitcher.raster_data
+    ff = bool(rd.loc[rd["image_path_parent"] == run.root / parent, "apply_ff_correction"].iloc[0])
+    return {"raster": spec, "path": str(path), "rotation": float(rotation), "overlap": float(overlap),
+            "flat_field": ff, "ok": bool(ok), "error": err, **extra}
+
+
 def teststitch(run: Run, redo: bool = False, **_) -> dict:
     """Stitch the test rasters with the user's settings and wait for a person's approval.
 
     No parameters are estimated here: rotation and overlaps come from processing.yaml.
     Always ends in needs_human until `mercury-run approve` records the approval.
     """
-    from mercury.stitching import ImageStitcher
-
     require(run, "preflight")
     cfg, st = run.cfg, run.cfg["stitching"]
     key = teststitch_key(run)
@@ -402,21 +437,13 @@ def teststitch(run: Run, redo: bool = False, **_) -> dict:
     rasters = raster_table(load_imaging(run))
     stitches = []
     with captured(run, "teststitch") as logfile:
-        stitcher = ImageStitcher(run.root)
-        rd = stitcher.raster_data  # same flat-field selection as the stitch stage
-        rd.loc[ff_mask(rd["image_path_parent"].map(str), st["ff_correction"]), "apply_ff_correction"] = True
+        stitcher = prepared_stitcher(run)
         for spec in st["test_rasters"]:
             parent = resolve_raster(rasters, spec)
-            row = rasters.loc[rasters["image_path_parent"] == parent].iloc[0]
-            nose = nose_str(pd.Series([row["nosepiece"]])).iloc[0]
-            ov = ov_user.get(nose, float(row["raster_overlap"]))
-            out = run.root / "qc" / "test_stitches" / f"{Path(parent).name}__rot{rotation:g}_ov{ov:g}.tif"
-            ok, path, err = stitcher.stitch_raster(run.root / parent, rotation, out, overlap=ov,
-                                                   acqui_origin=tuple(cfg["acqui_origin"]), method=st["method"])
-            ff = bool(rd.loc[rd["image_path_parent"] == run.root / parent, "apply_ff_correction"].iloc[0])
-            stitches.append({"raster": spec, "nosepiece": nose, "path": str(path), "rotation": rotation,
-                             "overlap": ov, "overlap_source": "user" if nose in ov_user else "imaging_csv",
-                             "flat_field": ff, "ok": bool(ok), "error": err})
+            nose, ov, src = raster_overlap(rasters, parent, ov_user)
+            stitches.append(stitch_candidate(run, stitcher, spec, parent, rotation, ov,
+                                             run.root / "qc" / "test_stitches",
+                                             nosepiece=nose, overlap_source=src))
 
     rep = calibration_report_path(run)
     run.resolved["stitching"] = plain({
@@ -475,6 +502,151 @@ def approve_teststitch(run: Run, approver: Optional[str] = None) -> dict:
     run.close_escalations("teststitch")
     run.log("approve", stage="teststitch", **approved)
     return approved
+
+
+# --------------------------------------------------------------------------- stitchsweep
+
+SWEEP_MAX_STITCHES = 48
+
+
+def sweep_axis(spec: Optional[str], name: str) -> Optional[List[float]]:
+    """Parse a sweep axis: 'a,b,c' or 'start:stop:step' (stop included). None passes through."""
+    if spec is None:
+        return None
+    text = str(spec).strip()
+    try:
+        if ":" in text:
+            start, stop, step = (float(x) for x in text.split(":"))
+            if step <= 0:
+                raise ValueError("step must be > 0")
+            n = int(round((stop - start) / step))
+            values = [round(start + i * step, 10) for i in range(n + 1)]
+        else:
+            values = [float(x) for x in text.split(",") if x.strip()]
+    except ValueError as e:
+        raise StageError(f"Cannot parse --{name} {spec!r}: {e}. Use 'a,b,c' or 'start:stop:step'.")
+    if not values:
+        raise StageError(f"--{name} {spec!r} is empty")
+    return values
+
+
+def stitchsweep(run: Run, rotations: Optional[List[float]] = None, overlaps: Optional[List[float]] = None,
+                raster_specs: Optional[List[str]] = None, score: bool = False,
+                max_stitches: int = SWEEP_MAX_STITCHES) -> dict:
+    """Stitch every (rotation, overlap) combination on each raster, for a person to look at.
+
+    Exploration, not a stage: it writes no stage state and cannot satisfy teststitch's
+    approval. Its products are the images under <root>/qc/sweeps/<timestamp>/, an
+    index.csv beside them, and the value to put in processing.yaml by hand.
+
+    Defaults: rasters from stitching.test_rasters, rotation from stitching.rotation, and
+    each raster's own overlap (overlap_by_nosepiece, else imaging.csv) — so sweeping one
+    axis holds the other at what the config already says.
+
+    With score=True, each raster's seams are registered once (rastering.measure_seams does
+    not depend on rotation or overlap) and every combination is scored against them, so the
+    table ranks the images before you open them. Those residuals come from the same
+    experimental seam code as mercury.calibration. The rotation is judged by the along-seam
+    residual and the overlap by the across-seam residual (independent drivers); use them to
+    order candidates, and decide on the images.
+    """
+    from mercury.stitching import rastering
+
+    require(run, "preflight")
+    st = run.cfg["stitching"]
+    ov_user = {str(k): float(v) for k, v in (st["overlap_by_nosepiece"] or {}).items()}
+    rasters = raster_table(load_imaging(run))
+    specs = list(raster_specs or st["test_rasters"])
+    if not specs:
+        raise StageError("No rasters to sweep: pass --raster, or set stitching.test_rasters.")
+    rots = list(rotations) if rotations else [float(st["rotation"])]
+
+    plan = []
+    for spec in specs:
+        parent = resolve_raster(rasters, spec)
+        nose, ov_default, src = raster_overlap(rasters, parent, ov_user)
+        ovs = list(overlaps) if overlaps else [ov_default]
+        plan.append({"spec": spec, "parent": parent, "nosepiece": nose, "overlaps": ovs,
+                     "overlap_source": "sweep" if overlaps else src})
+    total = sum(len(rots) * len(p["overlaps"]) for p in plan)
+    if total > max_stitches:
+        raise StageError(
+            f"{total} stitches ({len(specs)} raster(s) x {len(rots)} rotation(s) x overlaps) "
+            f"exceeds --max-stitches {max_stitches}. Narrow the grid or raise the cap; each "
+            "stitch writes a full-size TIF.")
+
+    outdir = run.root / "qc" / "sweeps" / now().replace(":", "-")
+    outdir.mkdir(parents=True, exist_ok=True)
+    rows = []
+    with captured(run, "stitchsweep") as logfile:
+        stitcher = prepared_stitcher(run)
+        for p in plan:
+            seams = None
+            if score:
+                df = stitcher.raster_data[stitcher.raster_data["image_path_parent"] == run.root / p["parent"]]
+                row = rasters.loc[rasters["image_path_parent"] == p["parent"]].iloc[0]
+                ov0 = float(row["raster_overlap"])
+                try:
+                    seams = rastering.measure_seams(
+                        df["image_path"].to_list(),
+                        dims=(int(row["raster_width"]), int(row["raster_height"])),
+                        acqui_ori=tuple(run.cfg["acqui_origin"]),
+                        overlap0=ov0 if 0.0 < ov0 < 1.0 else 0.1,
+                    )
+                except Exception as e:  # scoring is a convenience; the images are the point
+                    print(f"seam measurement failed for {p['spec']}: {type(e).__name__}: {e}")
+            for rot in rots:
+                for ov in p["overlaps"]:
+                    rec = stitch_candidate(run, stitcher, p["spec"], p["parent"], rot, ov, outdir,
+                                           nosepiece=p["nosepiece"])
+                    if seams is not None and len(seams):
+                        s = rastering.score_seams(seams, rot, ov)
+                        rec.update({"n_inliers": s["n_inliers"],
+                                    "along_median_abs": s["along_median_abs"],
+                                    "across_median_abs": s["across_median_abs"]})
+                    rows.append(rec)
+
+    table = pd.DataFrame(rows)
+    index_csv = outdir / "index.csv"
+    table.to_csv(index_csv, index=False)
+
+    cols = [c for c in ("raster", "nosepiece", "rotation", "overlap", "along_median_abs",
+                        "across_median_abs", "n_inliers", "ok", "path") if c in table]
+    scored = "along_median_abs" in table and table["along_median_abs"].notna().any()
+    shown = table.sort_values(["along_median_abs", "across_median_abs"]) if scored else table
+    print(shown[cols].to_string(index=False, float_format=lambda v: f"{v:g}"))
+
+    failed = [r for r in rows if not r["ok"]]
+    best = None
+    if scored:
+        # The two residuals have independent drivers (see rastering.score_seams): a seam's
+        # along-offset is what the rotation gets wrong, its across-offset what the overlap
+        # gets wrong. Ranking on one number would let a bad overlap bury a sharp rotation
+        # minimum, so each axis is reported from its own column.
+        a = table.loc[table["along_median_abs"].idxmin()]
+        c = table.loc[table["across_median_abs"].idxmin()]
+        best = {"rotation": {"value": float(a["rotation"]), "along_median_abs": float(a["along_median_abs"]),
+                             "path": str(a["path"])},
+                "overlap": {"value": float(c["overlap"]), "across_median_abs": float(c["across_median_abs"]),
+                            "path": str(c["path"])}}
+        print(f"\nlowest along-seam residual (rotation): {a['rotation']:g} deg "
+              f"({a['along_median_abs']:.2f} px)")
+        print(f"lowest across-seam residual (overlap):  {c['overlap']:g} "
+              f"({c['across_median_abs']:.2f} px; positive across = gap, overlap set too high)")
+        if len(table["overlap"].unique()) == 1 and c["across_median_abs"] > 1.0:
+            print("  across stays high at the one overlap swept: sweep --overlaps too.")
+    print(f"\n{len(rows) - len(failed)}/{len(rows)} stitched -> {outdir}")
+    print("Open the images and pick the one whose tiles meet cleanly, then set it in "
+          f"{run.config_path} by hand:\n  stitching:\n    rotation: <value>"
+          + (f"\n    overlap_by_nosepiece: {{'{plan[0]['nosepiece']}': <value>}}" if overlaps else "")
+          + "\nThen rerun `mercury-run teststitch` and approve. This sweep records nothing: "
+            "it cannot stand in for that approval.")
+
+    info = {"outdir": str(outdir), "index": str(index_csv), "n_stitches": len(rows),
+            "n_failed": len(failed), "rotations": rots, "rasters": specs, "scored": bool(score),
+            "best": best, "log": str(logfile)}
+    run.log("stitchsweep", **info, stitches=rows)
+    return result("stitchsweep", "warn" if failed else "pass", **info)
 
 
 # --------------------------------------------------------------------------- stitch / bgsub

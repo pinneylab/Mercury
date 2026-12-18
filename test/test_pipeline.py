@@ -330,6 +330,72 @@ def test_settings_change_voids_approval(tmp_path, monkeypatch):
     assert new != first["summary"]["test_stitches"][0]["path"] and Path(new).exists()
 
 
+# --------------------------------------------------------------------------- stitchsweep
+
+def test_sweep_axis_parses_lists_and_ranges():
+    assert stages.sweep_axis("0.9,1.0,1.1", "rotations") == [0.9, 1.0, 1.1]
+    assert stages.sweep_axis("0.8:1.0:0.1", "rotations") == [0.8, 0.9, 1.0]  # stop included
+    assert stages.sweep_axis("-7:-6.8:0.1", "rotations") == [-7.0, -6.9, -6.8]
+    assert stages.sweep_axis(None, "rotations") is None
+    for bad in ("1:2", "a,b", "1:2:0", ""):
+        with pytest.raises(stages.StageError):
+            stages.sweep_axis(bad, "rotations")
+
+
+def test_stitchsweep_writes_an_image_per_combination(tmp_path, monkeypatch):
+    run = Run(_textured_experiment(tmp_path, monkeypatch))
+    assert stages.preflight(run)["status"] in stages.OK
+    res = stages.stitchsweep(run, rotations=[0.8, 0.9], overlaps=[0.1, 0.11])
+
+    assert res["status"] == "pass" and res["summary"]["n_stitches"] == 4
+    outdir = Path(res["summary"]["outdir"])
+    assert outdir.parent == run.root / "qc" / "sweeps"
+    tifs = sorted(p.name for p in outdir.glob("*.tif"))
+    assert len(tifs) == 4 and all(io.imread(outdir / t).size for t in tifs)
+    assert {"rot0.8_ov0.1", "rot0.9_ov0.11"} <= {t.split("__")[1][:-4] for t in tifs}
+    index = pd.read_csv(outdir / "index.csv")
+    assert len(index) == 4 and index["ok"].all()
+
+    # Exploration only: no stage state, and teststitch still has to run and be approved.
+    assert run.stage("stitchsweep") == {} and "stitchsweep" not in stages.ORDER
+    assert run.stage("teststitch").get("status") is None
+    events = [json.loads(l)["event"] for l in run.log_path.read_text().splitlines()]
+    assert "stitchsweep" in events
+
+
+def test_stitchsweep_scoring_finds_the_true_rotation_and_overlap(tmp_path, monkeypatch):
+    """The synthetic raster is built at THETA with 10% overlap; the residuals should say so.
+
+    Rotation is judged by the along-seam residual and overlap by the across-seam one, so a
+    grid that is wrong on one axis must still identify the other.
+    """
+    run = Run(_textured_experiment(tmp_path, monkeypatch))
+    assert stages.preflight(run)["status"] in stages.OK
+    res = stages.stitchsweep(run, rotations=[THETA - 0.4, THETA, THETA + 0.4],
+                             overlaps=[0.1, 0.13], score=True)
+
+    best = res["summary"]["best"]
+    assert best["rotation"]["value"] == THETA and best["overlap"]["value"] == 0.1
+    index = pd.read_csv(Path(res["summary"]["outdir"]) / "index.csv")
+    assert len(index) == 6 and index["n_inliers"].gt(0).all()
+    # along tracks rotation only, across tracks overlap only
+    assert index.groupby("rotation")["along_median_abs"].min().idxmin() == THETA
+    assert index.loc[index["overlap"] == 0.13, "across_median_abs"].min() > \
+           index.loc[index["overlap"] == 0.1, "across_median_abs"].max()
+
+
+def test_stitchsweep_defaults_to_the_config_and_refuses_a_huge_grid(tmp_path, monkeypatch):
+    run = Run(_textured_experiment(tmp_path, monkeypatch))
+    assert stages.preflight(run)["status"] in stages.OK
+
+    res = stages.stitchsweep(run)  # no axes given: the config's own rotation and overlap
+    (row,) = pd.read_csv(Path(res["summary"]["outdir"]) / "index.csv").to_dict("records")
+    assert row["rotation"] == THETA and row["overlap"] == 0.1
+
+    with pytest.raises(stages.StageError, match="exceeds --max-stitches"):
+        stages.stitchsweep(run, rotations=[0.1 * i for i in range(10)], overlaps=[0.1, 0.11], max_stitches=4)
+
+
 def test_teststitch_is_cached_while_pending(tmp_path, monkeypatch):
     import mercury.stitching as stitching
 
